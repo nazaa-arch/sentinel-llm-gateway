@@ -211,6 +211,8 @@ class UUPDPComplianceResponse(BaseModel):
     package_name: str
     package_version: str | None = None
     catalog_version: str | None = None
+    legal_review_status: str | None = None
+    legal_reviewer: str | None = None
     law_reference: str
     disclaimer: str
     repository_url: str

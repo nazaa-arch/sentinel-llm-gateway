@@ -2,6 +2,11 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [1.3.1] - 2026-12-24 (`update`)
+
+### Changed
+- **Upgraded to `uupdp-mcp-skill>=1.1.0` (Legal-Reviewed Catalog):** Updated companion dependency to `uupdp-mcp-skill>=1.1.0` (peer-reviewed by **Alvi Rahmawati, S.H.**, Mahasiswi Magister Hukum, 2026-12-24), surfaced `legal_review_status` & `legal_reviewer` in `GET /v1/compliance/uupdp`, and replaced non-statutory `"Data Kontak Pribadi"` / `"Data Identitas Kependudukan"` labels in Pasal 4 ayat (3) PII metadata with accurate technical-interpretation descriptions.
+
 ## [1.3.0] - 2026-12-24 (`update`)
 
 ### Added

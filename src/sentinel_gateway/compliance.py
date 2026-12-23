@@ -39,25 +39,37 @@ _PII_UUPDP_MAP: dict[str, dict[str, str]] = {
     "NIK": {
         "uupdp_data_class": "umum",
         "uupdp_article": "Pasal 4 ayat (3)",
-        "uupdp_category": "Data Identitas Kependudukan",
+        "uupdp_category": (
+            "Data Pribadi Umum (data yang dikombinasikan untuk mengidentifikasi seseorang; "
+            "penafsiran teknis)"
+        ),
         "uupdp_control_id": "uupdp-004-data-classification",
     },
     "PHONE": {
         "uupdp_data_class": "umum",
         "uupdp_article": "Pasal 4 ayat (3)",
-        "uupdp_category": "Data Kontak Pribadi",
+        "uupdp_category": (
+            "Data Pribadi Umum (data yang dikombinasikan untuk mengidentifikasi seseorang; "
+            "penafsiran teknis)"
+        ),
         "uupdp_control_id": "uupdp-004-data-classification",
     },
     "EMAIL": {
         "uupdp_data_class": "umum",
         "uupdp_article": "Pasal 4 ayat (3)",
-        "uupdp_category": "Data Kontak Pribadi",
+        "uupdp_category": (
+            "Data Pribadi Umum (data yang dikombinasikan untuk mengidentifikasi seseorang; "
+            "penafsiran teknis)"
+        ),
         "uupdp_control_id": "uupdp-004-data-classification",
     },
     "MENTION": {
         "uupdp_data_class": "umum",
         "uupdp_article": "Pasal 4 ayat (3)",
-        "uupdp_category": "Pengidentifikasi Daring Umum",
+        "uupdp_category": (
+            "Data Pribadi Umum (data yang dikombinasikan untuk mengidentifikasi seseorang; "
+            "penafsiran teknis)"
+        ),
         "uupdp_control_id": "uupdp-004-data-classification",
     },
 }
@@ -229,6 +241,8 @@ def assess_uupdp_posture(
             "package_name": UUPDP_PYPI_PACKAGE,
             "package_version": None,
             "catalog_version": None,
+            "legal_review_status": None,
+            "legal_reviewer": None,
             "law_reference": "UU No. 27 Tahun 2022 tentang Pelindungan Data Pribadi",
             "disclaimer": "Alat bantu teknis rekayasa privasi, bukan nasihat hukum.",
             "repository_url": UUPDP_REPO_URL,
@@ -271,6 +285,8 @@ def assess_uupdp_posture(
         "package_name": UUPDP_PYPI_PACKAGE,
         "package_version": backend.package_version,
         "catalog_version": backend.catalog_version,
+        "legal_review_status": getattr(catalog.manifest, "review_status", None),
+        "legal_reviewer": getattr(catalog.manifest, "reviewer", None),
         "law_reference": catalog.manifest.law_reference,
         "disclaimer": catalog.manifest.disclaimer,
         "repository_url": UUPDP_REPO_URL,

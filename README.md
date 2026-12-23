@@ -79,7 +79,7 @@ pip install uupdp-mcp-skill
 pip install -e ".[uupdp]"
 
 # Option C — Pin directly from the official GitHub repository:
-pip install "uupdp-mcp-skill @ git+https://github.com/nazaa-arch/uupdp-mcp-skill.git@v1.0.1"
+pip install "uupdp-mcp-skill @ git+https://github.com/nazaa-arch/uupdp-mcp-skill.git@v1.1.0"
 ```
 
 Once installed, Sentinel automatically unlocks:

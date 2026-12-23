@@ -30,6 +30,8 @@ class TestUUPDPComplianceIntegration:
         data = resp.json()
         assert data["package_installed"] is True
         assert data["package_name"] == "uupdp-mcp-skill"
+        assert data["legal_review_status"] == "peer_reviewed_legal_background"
+        assert data["legal_reviewer"] == "Alvi Rahmawati, S.H."
         assert data["repository_url"] == "https://github.com/nazaa-arch/uupdp-mcp-skill"
         assert data["pypi_url"] == "https://pypi.org/project/uupdp-mcp-skill/"
         assert data["cross_border_transfer"] is False
@@ -105,6 +107,7 @@ class TestUUPDPComplianceIntegration:
         by_type = {e["entity_type"]: e["metadata"] for e in body["pii_entities"]}
         assert by_type["NIK"]["uupdp_data_class"] == "umum"
         assert by_type["NIK"]["uupdp_article"] == "Pasal 4 ayat (3)"
+        assert "Data Kontak Pribadi" not in by_type["NIK"]["uupdp_category"]
         assert by_type["NPWP"]["uupdp_data_class"] == "spesifik"
         assert by_type["NPWP"]["uupdp_article"] == "Pasal 4 ayat (2)"
         assert "uupdp-034-dpia" in body["uupdp_applicable_controls"]
