@@ -59,8 +59,9 @@ jobs:
           assert ui.is_file(), f'Missing packaged static asset: {ui}'
           with TestClient(create_app(Settings(db_path='/tmp/ci_smoke.db'))) as client:
               assert client.get('/').status_code == 200
-              assert client.get('/health').json()['status'] == 'ok'
+              assert client.get('/health').json()['uupdp_catalog_installed'] is True
               assert client.get('/v1/models').status_code == 200
+              assert client.get('/v1/compliance/uupdp').json()['package_installed'] is True
               assert client.get('/metrics').status_code == 200
               stream_res = client.post(
                   '/v1/chat/completions',

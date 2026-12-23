@@ -124,6 +124,7 @@ class GuardInspectResponse(BaseModel):
     redacted_text: str
     pii_count: int
     pii_entities: list[PIIEntityOut]
+    uupdp_applicable_controls: list[str] = Field(default_factory=list)
     injection_score: float
     toxicity_score: float
     risk_score: float
@@ -181,6 +182,48 @@ class HealthResponse(BaseModel):
     model: str
     policy_mode: str
     cache_entries: int
+    uupdp_catalog_installed: bool = False
+    uupdp_catalog_version: str | None = None
+
+
+class UUPDPAssessRequest(BaseModel):
+    """System & organizational readiness payload for ``POST /v1/compliance/uupdp/assess``."""
+
+    role: Literal["pengendali", "prosesor"] = "pengendali"
+    processes_specific_data: bool = True
+    automated_decision_making: bool = False
+    public_service: bool = False
+    large_scale_monitoring: bool = False
+    dpo_applicable: bool = False
+    explicit_consent: bool = False
+    purpose_limitation: bool = True
+    retention_policy: bool = True
+    encryption_at_rest: bool = True
+    breach_notification_72h: bool = False
+    dpo_assigned: bool = False
+    data_subject_rights: bool = False
+
+
+class UUPDPComplianceResponse(BaseModel):
+    """UU PDP (UU No. 27/2022) & PP 33/2026 posture powered by ``uupdp-mcp-skill``."""
+
+    package_installed: bool
+    package_name: str
+    package_version: str | None = None
+    catalog_version: str | None = None
+    law_reference: str
+    disclaimer: str
+    repository_url: str
+    pypi_url: str
+    install_hint: str
+    active_provider: str
+    cross_border_transfer: bool
+    pii_redaction_enabled: bool
+    api_key_configured: bool
+    system_profile: dict[str, Any]
+    applicable_controls: list[dict[str, Any]]
+    readiness_audit: dict[str, Any] | None = None
+    recommendations: list[str] = Field(default_factory=list)
 
 
 class CacheClearResponse(BaseModel):

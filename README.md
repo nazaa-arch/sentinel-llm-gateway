@@ -1,10 +1,10 @@
 # Sentinel LLM Gateway
 
-[![CI](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml) ![Update](https://img.shields.io/badge/label-update%20%7C%202026--12--24-2ea44f) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+[![CI](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml) ![Update](https://img.shields.io/badge/label-update%20%7C%202026--12--24-2ea44f) [![UU PDP Catalog](https://img.shields.io/pypi/v/uupdp-mcp-skill?label=uupdp-mcp-skill)](https://pypi.org/project/uupdp-mcp-skill/) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
-**OpenAI-compatible AI Guardrails, Indonesian & Global PII Redaction Vault, Semantic Cache, and Observability Proxy built with FastAPI.**
+**OpenAI-compatible AI Guardrails, Indonesian & Global PII Redaction Vault, UU PDP Compliance Catalog Integration, Semantic Cache, and Observability Proxy built with FastAPI.**
 
-Sentinel LLM Gateway sits between client applications and upstream LLM providers (`local-demo`, **Ollama**, **Google Gemini**, and **OpenAI**). It enforces defense-in-depth prompt security, masks sensitive Indonesian & global PII before data leaves your trust boundary (aligned with Indonesia's **UU PDP No. 27/2022**), serves semantically equivalent queries from a persistent SQLite vector cache, and records real-time FinOps & security audit telemetry.
+Sentinel LLM Gateway sits between client applications and upstream LLM providers (`local-demo`, **Ollama**, **Google Gemini**, and **OpenAI**). It enforces defense-in-depth prompt security, masks sensitive Indonesian & global PII before data leaves your trust boundary, integrates directly with **[`uupdp-mcp-skill`](https://github.com/nazaa-arch/uupdp-mcp-skill)** (`pip install uupdp-mcp-skill`) for article-cited **UU PDP No. 27/2022 & PP No. 33/2026** control mapping, serves semantically equivalent queries from an in-memory BLAS + SQLite vector cache, and records real-time FinOps & security audit telemetry.
 
 ---
 
@@ -60,6 +60,33 @@ flowchart LR
    - **O(1) Incremental Metrics (`~0.23 µs` / >`4.4M ops/s`)**: Hydrates aggregate counters once from SQLite on startup and maintains incremental counters + a bounded 4,096-sample latency ring buffer in RAM so `/v1/metrics` and Prometheus `/metrics` never run full-table scans.
    - Interactive Web UI served at `/` with **Chat Playground**, **Live Guardrails & PII Inspector**, and **Real-Time Telemetry & Audit Dashboard**, plus OpenAPI Swagger docs at `/docs`.
 
+6. **Article-Cited UU PDP (UU No. 27/2022) & PP 33/2026 Compliance Bridge (`src/sentinel_gateway/compliance.py`)**
+   - **Recommended Companion Package**: Integrates natively with **[`nazaa-arch/uupdp-mcp-skill`](https://github.com/nazaa-arch/uupdp-mcp-skill)** on [PyPI (`uupdp-mcp-skill`)](https://pypi.org/project/uupdp-mcp-skill/).
+   - **Pasal 4 Specific vs. General PII Tagging**: Automatically classifies detected PII into **Data Pribadi Spesifik** (`Pasal 4 ayat (2)` — `NPWP`, `CARD`, `BANK_ACCOUNT`, triggering `uupdp-034-dpia`) and **Data Pribadi Umum** (`Pasal 4 ayat (3)` — `NIK`, `PHONE`, `EMAIL`, `MENTION`).
+   - **Pasal 56 Cross-Border LLM Transfer Detection**: Detects when prompts route to cross-border cloud LLM APIs (`gemini`, `openai`) vs. local/LAN `ollama` and maps applicable article-cited controls (`GET /v1/compliance/uupdp`, `POST /v1/compliance/uupdp/assess`).
+
+---
+
+## Recommended UU PDP Companion Package (`uupdp-mcp-skill`)
+
+For full Indonesian **UU No. 27 Tahun 2022 (UU PDP)** & **PP No. 33 Tahun 2026** article-cited control mapping, compliance readiness scoring, CLI auditing (`uupdp-mcp`), and MCP Server support (`uupdp-mcp-server`) for AI coding agents, install the official companion package from [PyPI](https://pypi.org/project/uupdp-mcp-skill/) or [GitHub (`nazaa-arch/uupdp-mcp-skill`)](https://github.com/nazaa-arch/uupdp-mcp-skill):
+
+```bash
+# Option A — Install directly from PyPI (recommended):
+pip install uupdp-mcp-skill
+
+# Option B — Install Sentinel together with the [uupdp] extra:
+pip install -e ".[uupdp]"
+
+# Option C — Pin directly from the official GitHub repository:
+pip install "uupdp-mcp-skill @ git+https://github.com/nazaa-arch/uupdp-mcp-skill.git@v1.0.1"
+```
+
+Once installed, Sentinel automatically unlocks:
+- **`GET /v1/compliance/uupdp`** (supports `?q=3x24&role=pengendali`): Live gateway posture + article-cited UU PDP & PP 33/2026 obligations (`uupdp-004-data-classification`, `uupdp-034-dpia`, `uupdp-035-security-encryption`, `uupdp-056-crossborder-transfer`, etc.).
+- **`POST /v1/compliance/uupdp/assess`**: Interactive system profile & readiness audit (`COMPLIANT` / `PARTIAL` / `NON_COMPLIANT`).
+- **MCP Server (`uupdp-mcp-server`) & CLI (`uupdp-mcp`)**: Run `uupdp-mcp-server` alongside Sentinel in Claude Desktop, Cursor, or Antigravity so AI agents can query UU PDP obligations while Sentinel enforces runtime data-plane PII redaction.
+
 ---
 
 ## Quickstart
@@ -69,7 +96,7 @@ flowchart LR
 Works on **Linux, macOS, and Windows**:
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[uupdp,dev]"
 uvicorn sentinel_gateway.api:app --reload --port 8000
 ```
 
@@ -173,7 +200,9 @@ curl -X POST http://127.0.0.1:8000/v1/guard/inspect \
 | `GET` | `/health` | Gateway health, active provider, policy mode, and cache size |
 | `GET` | `/v1/models` | OpenAI-compatible model listing (drop-in for Open WebUI / SDKs) |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat proxy with guardrails, PII vault, and semantic cache |
-| `POST` | `/v1/guard/inspect` | Dry-run PII, prompt injection, obfuscation, and toxicity inspection |
+| `POST` | `/v1/guard/inspect` | Dry-run PII (with UU PDP Pasal 4 classification), prompt injection, obfuscation, and toxicity inspection |
+| `GET` | `/v1/compliance/uupdp` | Live UU PDP No. 27/2022 & PP 33/2026 posture and article-cited controls via [`uupdp-mcp-skill`](https://github.com/nazaa-arch/uupdp-mcp-skill) |
+| `POST` | `/v1/compliance/uupdp/assess` | Interactive UU PDP system-profile mapping & readiness audit (`COMPLIANT` / `PARTIAL` / `NON_COMPLIANT`) |
 | `GET` | `/v1/metrics` | Live p50/p95 latency, cache hit rate, block rate, and estimated cost saved (JSON) |
 | `GET` | `/metrics` | Prometheus text exposition metrics for Grafana / Prometheus scraping |
 | `GET` | `/v1/audit?limit=50&action=block` | Paginated, redacted audit logs |

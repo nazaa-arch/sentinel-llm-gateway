@@ -2,6 +2,13 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [1.3.0] - 2026-12-24 (`update`)
+
+### Added
+- **Official `uupdp-mcp-skill` Integration (`src/sentinel_gateway/compliance.py`):** Native integration with [`nazaa-arch/uupdp-mcp-skill`](https://github.com/nazaa-arch/uupdp-mcp-skill) on PyPI (`pip install uupdp-mcp-skill` or `pip install "sentinel-llm-gateway[uupdp]"`), linking Sentinel's runtime data-plane PII redaction with the versioned, article-cited UU No. 27 Tahun 2022 (UU PDP) & PP No. 33 Tahun 2026 control catalog.
+- **UU PDP Compliance Endpoints (`GET /v1/compliance/uupdp` & `POST /v1/compliance/uupdp/assess`):** Automatically detects cross-border cloud LLM transfers (`gemini`, `openai` -> Pasal 56 `uupdp-056-crossborder-transfer`) vs. local/LAN inference (`ollama`, `local-demo`), maps applicable UU PDP & PP 33/2026 controls, supports keyword obligation search (`?q=3x24`), and runs readiness audits (`COMPLIANT` / `PARTIAL` / `NON_COMPLIANT`) with graceful install guidance when `uupdp-mcp-skill` is absent.
+- **UU PDP Pasal 4 PII Classification Enrichment:** Enriches `/v1/guard/inspect` and completion PII metadata with `uupdp_data_class` (`spesifik` Pasal 4 ayat (2) vs. `umum` Pasal 4 ayat (3)), triggering `uupdp-034-dpia` when financial PII (`NPWP`, `CARD`, `BANK_ACCOUNT`) is detected, and exposes `uupdp_catalog_installed` / `uupdp_catalog_version` in `GET /health`.
+
 ## [1.2.0] - 2026-12-24 (`update`)
 
 ### Added

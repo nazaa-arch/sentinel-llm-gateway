@@ -402,6 +402,7 @@
       <div class="header-meta">
         <span class="pill"><span class="dot"></span> <span id="health-status">Connecting...</span></span>
         <span class="pill">Cache: <strong id="health-cache">0</strong> entries</span>
+        <span class="pill"><a id="health-uupdp" href="/v1/compliance/uupdp" target="_blank" rel="noopener" title="Powered by nazaa-arch/uupdp-mcp-skill on PyPI">UU PDP Catalog &nearr;</a></span>
         <span class="pill"><a href="/docs" target="_blank" rel="noopener">OpenAPI /docs &nearr;</a></span>
       </div>
     </div>
@@ -698,6 +699,12 @@
         document.getElementById("health-status").textContent =
           `${data.provider} (${data.model}) · policy: ${data.policy_mode}`;
         document.getElementById("health-cache").textContent = data.cache_entries;
+        const uupdpEl = document.getElementById("health-uupdp");
+        if (uupdpEl) {
+          uupdpEl.textContent = data.uupdp_catalog_installed
+            ? `UU PDP v${data.uupdp_catalog_version || "1.0"} ↗`
+            : "Install uupdp-mcp-skill ↗";
+        }
       } catch {
         document.getElementById("health-status").textContent = "Offline";
       }

@@ -19,6 +19,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Str
 
 from sentinel_gateway import __version__
 from sentinel_gateway.cache import SemanticCache, normalize_for_exact_hash
+from sentinel_gateway.compliance import (
+    assess_uupdp_posture,
+    classify_pii_uupdp,
+    derive_applicable_control_ids,
+    get_uupdp_status,
+    is_cross_border_provider,
+)
 from sentinel_gateway.config import PolicyMode, Settings, get_settings
 from sentinel_gateway.guardrails import GuardrailsEngine
 from sentinel_gateway.pii import PIIRedactor, PIIVault, StreamingPIIRestorer
@@ -46,6 +53,8 @@ from sentinel_gateway.schemas import (
     PIIEntityOut,
     SentinelMetadata,
     UsageStats,
+    UUPDPAssessRequest,
+    UUPDPComplianceResponse,
 )
 from sentinel_gateway.telemetry import SlidingWindowRateLimiter, TelemetryStore
 
@@ -62,7 +71,7 @@ def _serialize_pii_entities(entities: list) -> list[PIIEntityOut]:
             end=e.end,
             masked_preview=e.masked_preview,
             confidence=e.confidence,
-            metadata=e.metadata,
+            metadata={**classify_pii_uupdp(e.entity_type), **e.metadata},
         )
         for e in entities
     ]
@@ -234,6 +243,7 @@ def create_app(
     @app.get("/health", response_model=HealthResponse, tags=["System"])
     async def health() -> HealthResponse:
         provider, model = router.resolve_provider_and_model()
+        uupdp_ok, _pkg_ver, cat_ver = get_uupdp_status()
         return HealthResponse(
             status="ok",
             version=__version__,
@@ -241,6 +251,8 @@ def create_app(
             model=model,
             policy_mode=cfg.policy_mode,
             cache_entries=cache.count(),
+            uupdp_catalog_installed=uupdp_ok,
+            uupdp_catalog_version=cat_ver,
         )
 
     @app.get("/v1/models", response_model=ModelListResponse, tags=["OpenAI-Compatible Gateway"])
@@ -298,18 +310,81 @@ def create_app(
             action = "redact"
 
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        active_prov, _ = router.resolve_provider_and_model()
+        cross_border = is_cross_border_provider(active_prov, cfg.ollama_base_url)
+        uupdp_controls = derive_applicable_control_ids(
+            [e.entity_type for e in pii_result.entities],
+            cross_border=cross_border,
+        )
         return GuardInspectResponse(
             action=action,
             allowed=guard_eval.allowed,
             redacted_text=output_text,
             pii_count=len(pii_result.entities),
             pii_entities=_serialize_pii_entities(pii_result.entities),
+            uupdp_applicable_controls=uupdp_controls,
             injection_score=guard_eval.injection_score,
             toxicity_score=guard_eval.toxicity_score,
             risk_score=guard_eval.risk_score,
             signals=_serialize_signals(guard_eval.signals),
             latency_ms=elapsed_ms,
         )
+
+    @app.get(
+        "/v1/compliance/uupdp",
+        response_model=UUPDPComplianceResponse,
+        tags=["UU PDP Compliance"],
+    )
+    async def get_uupdp_compliance(
+        q: str | None = Query(
+            default=None,
+            max_length=120,
+            description="Optional keyword filter across UU PDP & PP 33/2026 controls.",
+        ),
+        role: str = Query(
+            default="pengendali",
+            pattern="^(pengendali|prosesor)$",
+            description="Controller ('pengendali') or processor ('prosesor') role.",
+        ),
+    ) -> UUPDPComplianceResponse:
+        active_prov, _ = router.resolve_provider_and_model()
+        report = assess_uupdp_posture(
+            cfg,
+            active_provider=active_prov,
+            role=role,
+            query=q,
+        )
+        return UUPDPComplianceResponse(**report)
+
+    @app.post(
+        "/v1/compliance/uupdp/assess",
+        response_model=UUPDPComplianceResponse,
+        tags=["UU PDP Compliance"],
+    )
+    async def assess_uupdp_compliance(
+        payload: UUPDPAssessRequest,
+    ) -> UUPDPComplianceResponse:
+        active_prov, _ = router.resolve_provider_and_model()
+        report = assess_uupdp_posture(
+            cfg,
+            active_provider=active_prov,
+            role=payload.role,
+            processes_specific_data=payload.processes_specific_data,
+            automated_decision_making=payload.automated_decision_making,
+            public_service=payload.public_service,
+            large_scale_monitoring=payload.large_scale_monitoring,
+            dpo_applicable=payload.dpo_applicable,
+            checklist_overrides={
+                "explicit_consent": payload.explicit_consent,
+                "purpose_limitation": payload.purpose_limitation,
+                "retention_policy": payload.retention_policy,
+                "encryption_at_rest": payload.encryption_at_rest,
+                "breach_notification_72h": payload.breach_notification_72h,
+                "dpo_assigned": payload.dpo_assigned,
+                "data_subject_rights": payload.data_subject_rights,
+            },
+        )
+        return UUPDPComplianceResponse(**report)
 
     @app.post(
         "/v1/chat/completions",

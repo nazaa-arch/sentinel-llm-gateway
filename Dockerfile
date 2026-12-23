@@ -10,7 +10,7 @@ COPY src ./src
 COPY eval ./eval
 
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir . \
+    && pip install --no-cache-dir ".[uupdp]" \
     && adduser --disabled-password --gecos "" sentinel \
     && mkdir -p /app/data \
     && chown -R sentinel:sentinel /app
