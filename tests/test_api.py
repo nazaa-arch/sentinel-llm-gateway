@@ -281,3 +281,54 @@ class TestGatewayAPI:
                 messages=[ChatMessage(role="user", content="Hello")],
                 model="../../evil?foo=bar",
             )
+
+    def test_models_and_prometheus_metrics_endpoints(self, gateway_client: TestClient) -> None:
+        models_resp = gateway_client.get("/v1/models")
+        assert models_resp.status_code == 200
+        models_data = models_resp.json()
+        assert models_data["object"] == "list"
+        model_ids = {m["id"] for m in models_data["data"]}
+        assert "sentinel-demo-v1" in model_ids
+        assert "gemini-2.5-flash" in model_ids
+
+        prom_resp = gateway_client.get("/metrics")
+        assert prom_resp.status_code == 200
+        assert "text/plain" in prom_resp.headers["content-type"]
+        assert "sentinel_requests_total 0" in prom_resp.text
+        assert "sentinel_cache_entries 0" in prom_resp.text
+
+    def test_optional_api_key_authentication_and_cors(self, tmp_path: Path) -> None:
+        settings = Settings(
+            db_path=str(tmp_path / "auth.db"),
+            api_key="sentinel-secret-test-key",
+            cors_origins="http://localhost:3000",
+        )
+        app = create_app(settings=settings, simulated_demo_latency_ms=0.0)
+        with TestClient(app) as client:
+            # Public health & UI remain accessible without key
+            assert client.get("/health").status_code == 200
+            assert client.get("/").status_code == 200
+
+            # /v1/* and /metrics reject missing or wrong key
+            assert client.get("/v1/models").status_code == 401
+            assert client.get("/metrics").status_code == 401
+            assert (
+                client.get("/v1/models", headers={"Authorization": "Bearer wrong"}).status_code
+                == 401
+            )
+
+            # Valid Bearer token and X-API-Key both succeed
+            ok_bearer = client.get(
+                "/v1/models",
+                headers={
+                    "Authorization": "Bearer sentinel-secret-test-key",
+                    "Origin": "http://localhost:3000",
+                },
+            )
+            assert ok_bearer.status_code == 200
+            assert ok_bearer.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+            ok_header = client.get(
+                "/metrics", headers={"X-API-Key": "sentinel-secret-test-key"}
+            )
+            assert ok_header.status_code == 200

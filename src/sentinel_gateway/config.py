@@ -47,7 +47,7 @@ class Settings(BaseModel):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.0-flash"
+    gemini_model: str = "gemini-2.5-flash"
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
@@ -68,9 +68,11 @@ class Settings(BaseModel):
     cache_ttl_seconds: int = Field(default=3600, ge=1)
     cache_max_entries: int = Field(default=2000, ge=10)
 
-    # Persistence & rate limiting
+    # Persistence, auth, CORS & rate limiting
     db_path: str = "data/sentinel_gateway.db"
     rate_limit_rpm: int = Field(default=120, ge=1)
+    api_key: str | None = None
+    cors_origins: str = ""
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = ".env") -> Settings:

@@ -1,13 +1,16 @@
+# Bound to 127.0.0.1 by default so Docker does not bypass UFW on LAN/WAN.
+# Expose via reverse proxy (Caddy/Nginx HTTPS) or `tailscale serve`.
 services:
   sentinel-gateway:
     build: .
     container_name: sentinel-llm-gateway
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${SENTINEL_PORT:-8000}:8000"
     env_file:
       - path: .env
         required: false
     environment:
+      - TZ=${TZ:-Asia/Jakarta}
       - SENTINEL_HOST=0.0.0.0
       - SENTINEL_PORT=8000
       - SENTINEL_PROVIDER=${SENTINEL_PROVIDER:-local-demo}

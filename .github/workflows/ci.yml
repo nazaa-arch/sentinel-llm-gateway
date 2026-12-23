@@ -6,25 +6,34 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-test-eval:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install package and dev dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+          pip install --quiet ruff==0.11.12
 
-      - name: Lint with Ruff
+      - name: Lint with pinned Ruff
         run: ruff check src tests eval
 
       - name: Run unit and API integration tests
@@ -32,6 +41,9 @@ jobs:
 
       - name: Run guardrail, PII, and semantic cache benchmarks
         run: python eval/run_eval.py
+
+      - name: Validate Docker Compose syntax
+        run: docker compose config -q
 
       - name: Verify packaged UI asset and app startup smoke check
         run: |
@@ -46,4 +58,6 @@ jobs:
           with TestClient(create_app(Settings(db_path='/tmp/ci_smoke.db'))) as client:
               assert client.get('/').status_code == 200
               assert client.get('/health').json()['status'] == 'ok'
+              assert client.get('/v1/models').status_code == 200
+              assert client.get('/metrics').status_code == 200
           "

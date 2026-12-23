@@ -15,11 +15,17 @@ from sentinel_gateway.schemas import ChatMessage
 
 # Reference pricing (USD per 1,000 tokens: prompt_rate, completion_rate)
 MODEL_PRICING_PER_1K: dict[str, tuple[float, float]] = {
+    "gpt-4.1": (0.0020, 0.0080),
+    "gpt-4.1-mini": (0.00040, 0.00160),
     "gpt-4o": (0.0025, 0.0100),
     "gpt-4o-mini": (0.00015, 0.00060),
+    "gemini-3.5-flash-lite": (0.000075, 0.00030),
+    "gemini-2.5-flash": (0.00015, 0.00060),
+    "gemini-2.5-pro": (0.00125, 0.01000),
     "gemini-2.0-flash": (0.00010, 0.00040),
     "gemini-1.5-pro": (0.00125, 0.00500),
     "sentinel-demo-v1": (0.00015, 0.00060),
+    "qwen3:8b": (0.00005, 0.00015),
     "qwen2.5:7b": (0.00005, 0.00015),
     "llama3.1:8b": (0.00005, 0.00015),
 }
@@ -339,7 +345,7 @@ def _format_safe_provider_error(exc: Exception) -> str:
         return "upstream request timed out"
     if isinstance(exc, httpx.RequestError):
         return "upstream connection failed"
-    if isinstance(exc, (RuntimeError, ValueError)):
+    if isinstance(exc, RuntimeError | ValueError):
         return str(exc)
     return type(exc).__name__
 
@@ -367,6 +373,29 @@ class ProviderRouter:
         if provider == "openai":
             return provider, self.settings.openai_model
         return provider, self.settings.model
+
+    def list_available_models(self) -> list[dict[str, Any]]:
+        """Return OpenAI-compatible model descriptors for configured and demo backends."""
+        candidates: list[tuple[str, str]] = [
+            (self.settings.model, "sentinel-local-demo"),
+            (self.settings.ollama_model, "ollama"),
+            (self.settings.gemini_model, "google-gemini"),
+            (self.settings.openai_model, "openai"),
+        ]
+        seen: set[str] = set()
+        models: list[dict[str, Any]] = []
+        for model_id, owner in candidates:
+            if model_id and model_id not in seen:
+                seen.add(model_id)
+                models.append(
+                    {
+                        "id": model_id,
+                        "object": "model",
+                        "created": 1735689600,
+                        "owned_by": owner,
+                    }
+                )
+        return models
 
     async def generate(
         self,

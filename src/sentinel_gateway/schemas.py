@@ -187,3 +187,19 @@ class CacheClearResponse(BaseModel):
 
     cleared_entries: int
     status: Literal["cleared"] = "cleared"
+
+
+class ModelInfo(BaseModel):
+    """Single OpenAI-compatible model descriptor."""
+
+    id: str
+    object: Literal["model"] = "model"
+    created: int
+    owned_by: str
+
+
+class ModelListResponse(BaseModel):
+    """OpenAI-compatible ``GET /v1/models`` response payload."""
+
+    object: Literal["list"] = "list"
+    data: list[ModelInfo]

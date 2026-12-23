@@ -1,5 +1,7 @@
 # Sentinel LLM Gateway
 
+[![CI](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml) ![Update](https://img.shields.io/badge/label-update%20%7C%202026--12--24-2ea44f) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+
 **OpenAI-compatible AI Guardrails, Indonesian & Global PII Redaction Vault, Semantic Cache, and Observability Proxy built with FastAPI.**
 
 Sentinel LLM Gateway sits between client applications and upstream LLM providers (`local-demo`, **Ollama**, **Google Gemini**, and **OpenAI**). It enforces defense-in-depth prompt security, masks sensitive Indonesian & global PII before data leaves your trust boundary (aligned with Indonesia's **UU PDP No. 27/2022**), serves semantically equivalent queries from a persistent SQLite vector cache, and records real-time FinOps & security audit telemetry.
@@ -94,10 +96,14 @@ cp .env.example .env
 # Example: Google Gemini (sent via x-goog-api-key header, never in URL)
 # SENTINEL_PROVIDER=gemini
 # SENTINEL_GEMINI_API_KEY=your_key_here
+# SENTINEL_GEMINI_MODEL=gemini-2.5-flash
 #
 # Example: OpenAI
 # SENTINEL_PROVIDER=openai
 # SENTINEL_OPENAI_API_KEY=sk-...
+#
+# Optional: Require Bearer token or X-API-Key on /v1/* and /metrics
+# SENTINEL_API_KEY=replace-with-strong-random-key
 ```
 
 ### 3. Run with Docker Compose
@@ -149,9 +155,11 @@ curl -X POST http://127.0.0.1:8000/v1/guard/inspect \
 |---|---|---|
 | `GET` | `/` | Interactive dark-mode Web UI |
 | `GET` | `/health` | Gateway health, active provider, policy mode, and cache size |
+| `GET` | `/v1/models` | OpenAI-compatible model listing (drop-in for Open WebUI / SDKs) |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat proxy with guardrails, PII vault, and semantic cache |
 | `POST` | `/v1/guard/inspect` | Dry-run PII, prompt injection, obfuscation, and toxicity inspection |
-| `GET` | `/v1/metrics` | Live p50/p95 latency, cache hit rate, block rate, and estimated cost saved |
+| `GET` | `/v1/metrics` | Live p50/p95 latency, cache hit rate, block rate, and estimated cost saved (JSON) |
+| `GET` | `/metrics` | Prometheus text exposition metrics for Grafana / Prometheus scraping |
 | `GET` | `/v1/audit?limit=50&action=block` | Paginated, redacted audit logs |
 | `DELETE` | `/v1/cache` | Flush all semantic cache entries |
 

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from sentinel_gateway import __version__
 from sentinel_gateway.cache import SemanticCache
@@ -36,6 +38,8 @@ from sentinel_gateway.schemas import (
     GuardSignalOut,
     HealthResponse,
     MetricsSummary,
+    ModelInfo,
+    ModelListResponse,
     PIIEntityOut,
     SentinelMetadata,
     UsageStats,
@@ -117,6 +121,52 @@ def create_app(
         lifespan=lifespan,
     )
 
+    if cfg.cors_origins.strip():
+        origins = [o.strip() for o in cfg.cors_origins.split(",") if o.strip()]
+        if origins:
+            app.add_middleware(
+                CORSMiddleware,
+                allow_origins=origins,
+                allow_credentials=False,
+                allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+                allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+            )
+
+    if cfg.api_key:
+        expected_key = cfg.api_key
+
+        @app.middleware("http")
+        async def _api_key_auth_middleware(
+            request: Request,
+            call_next: Callable[[Request], Awaitable[Response]],
+        ) -> Response:
+            path = request.url.path
+            if request.method == "OPTIONS" or not (
+                path.startswith("/v1/") or path == "/metrics"
+            ):
+                return await call_next(request)
+
+            auth_header = request.headers.get("authorization", "")
+            token = ""
+            if auth_header.lower().startswith("bearer "):
+                token = auth_header[7:].strip()
+            else:
+                token = request.headers.get("x-api-key", "").strip()
+
+            if not token or not hmac.compare_digest(token, expected_key):
+                return JSONResponse(
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                    content={
+                        "error": {
+                            "message": "Invalid or missing Sentinel gateway API key.",
+                            "type": "authentication_error",
+                            "code": "invalid_api_key",
+                        }
+                    },
+                )
+            return await call_next(request)
+
     @app.exception_handler(Exception)
     async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled gateway error: %s", type(exc).__name__)
@@ -155,6 +205,46 @@ def create_app(
             model=model,
             policy_mode=cfg.policy_mode,
             cache_entries=cache.count(),
+        )
+
+    @app.get("/v1/models", response_model=ModelListResponse, tags=["OpenAI-Compatible Gateway"])
+    async def list_models() -> ModelListResponse:
+        items = [ModelInfo(**m) for m in router.list_available_models()]
+        return ModelListResponse(data=items)
+
+    @app.get("/metrics", response_class=PlainTextResponse, tags=["Observability"])
+    async def prometheus_metrics() -> PlainTextResponse:
+        m = telemetry.get_metrics()
+        lines = [
+            "# HELP sentinel_requests_total Total requests processed by Sentinel LLM Gateway.",
+            "# TYPE sentinel_requests_total counter",
+            f"sentinel_requests_total {m.total_requests}",
+            "# HELP sentinel_blocked_requests_total Total requests blocked by security guardrails.",
+            "# TYPE sentinel_blocked_requests_total counter",
+            f"sentinel_blocked_requests_total {m.blocked_requests}",
+            "# HELP sentinel_cache_hits_total Total semantic cache hits.",
+            "# TYPE sentinel_cache_hits_total counter",
+            f"sentinel_cache_hits_total {m.cache_hits}",
+            "# HELP sentinel_pii_redacted_total Total PII entities redacted.",
+            "# TYPE sentinel_pii_redacted_total counter",
+            f"sentinel_pii_redacted_total {m.total_pii_redacted}",
+            "# HELP sentinel_cache_entries Current number of entries in the semantic cache.",
+            "# TYPE sentinel_cache_entries gauge",
+            f"sentinel_cache_entries {cache.count()}",
+            "# HELP sentinel_latency_p50_ms Median request latency in milliseconds.",
+            "# TYPE sentinel_latency_p50_ms gauge",
+            f"sentinel_latency_p50_ms {m.p50_latency_ms}",
+            "# HELP sentinel_latency_p95_ms 95th percentile request latency in milliseconds.",
+            "# TYPE sentinel_latency_p95_ms gauge",
+            f"sentinel_latency_p95_ms {m.p95_latency_ms}",
+            "# HELP sentinel_estimated_cost_saved_usd Cumulative estimated USD saved via caching.",
+            "# TYPE sentinel_estimated_cost_saved_usd counter",
+            f"sentinel_estimated_cost_saved_usd {m.estimated_cost_saved_usd}",
+            "",
+        ]
+        return PlainTextResponse(
+            content="\n".join(lines),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
     @app.post("/v1/guard/inspect", response_model=GuardInspectResponse, tags=["Guardrails"])
