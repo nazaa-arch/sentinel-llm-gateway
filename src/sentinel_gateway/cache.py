@@ -1,4 +1,4 @@
-"""SQLite-backed semantic cache with exact-hash fast path and multi-view TF/n-gram cosine lookup."""
+"""High-performance SQLite + in-memory BLAS semantic cache with C-speed multi-view hashing."""
 
 from __future__ import annotations
 
@@ -7,11 +7,12 @@ import re
 import sqlite3
 import threading
 import time
+import zlib
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from sklearn.feature_extraction.text import HashingVectorizer
 
 # High-frequency bilingual (EN + ID) boilerplate and stopwords stripped before vectorization
 # so shared phrasing ("how do I...", "tolong jelaskan...") does not cause false-positive hits.
@@ -294,6 +295,53 @@ def canonicalize_for_embedding(text: str) -> str:
     return " ".join(filtered)
 
 
+@lru_cache(maxsize=2048)
+def _encode_cached_readonly(canonical: str, word_dims: int, char_dims: int) -> np.ndarray:
+    """Fast C-speed CRC32 multi-view (word + char_wb 3..5) unit-norm float32 encoder."""
+    total_dim = word_dims + char_dims
+    combined = np.zeros(total_dim, dtype=np.float32)
+    words = canonical.split()
+    crc32 = zlib.crc32
+
+    if words:
+        w_view = combined[:word_dims]
+        c_view = combined[word_dims:]
+        w_mask = word_dims - 1
+        c_mask = char_dims - 1
+        w_pow2 = (word_dims & w_mask) == 0
+        c_pow2 = (char_dims & c_mask) == 0
+
+        for word in words:
+            wb = word.encode("utf-8")
+            if len(wb) >= 2:
+                idx = (crc32(wb) & w_mask) if w_pow2 else (crc32(wb) % word_dims)
+                w_view[idx] += 1.0
+
+            padded = b" " + wb + b" "
+            plen = len(padded)
+            for n in (3, 4, 5):
+                if plen >= n:
+                    limit = plen - n + 1
+                    for i in range(limit):
+                        ng = padded[i : i + n]
+                        cidx = (crc32(ng, n) & c_mask) if c_pow2 else (crc32(ng, n) % char_dims)
+                        c_view[cidx] += 1.0
+
+        w_norm = float(np.linalg.norm(w_view))
+        if w_norm > 0.0:
+            w_view *= 0.72 / w_norm
+        c_norm = float(np.linalg.norm(c_view))
+        if c_norm > 0.0:
+            c_view *= 0.28 / c_norm
+
+        full_norm = float(np.linalg.norm(combined))
+        if full_norm > 0.0:
+            combined /= full_norm
+
+    combined.setflags(write=False)
+    return combined
+
+
 class PromptVectorizer:
     """Stateless multi-view (word + char_wb n-gram) L2-normalized dense prompt encoder."""
 
@@ -301,35 +349,11 @@ class PromptVectorizer:
         self.word_dims = word_dims
         self.char_dims = char_dims
         self.dim = word_dims + char_dims
-        self._word_vec = HashingVectorizer(
-            n_features=word_dims,
-            analyzer="word",
-            ngram_range=(1, 1),
-            alternate_sign=False,
-            norm="l2",
-            lowercase=True,
-        )
-        self._char_vec = HashingVectorizer(
-            n_features=char_dims,
-            analyzer="char_wb",
-            ngram_range=(3, 5),
-            alternate_sign=False,
-            norm="l2",
-            lowercase=True,
-        )
 
     def encode(self, text: str) -> np.ndarray:
         """Encode ``text`` into a unit-norm ``float32`` vector of length ``self.dim``."""
         canonical = canonicalize_for_embedding(text)
-        w_vec = self._word_vec.transform([canonical]).toarray()[0].astype(np.float32)
-        c_vec = self._char_vec.transform([canonical]).toarray()[0].astype(np.float32)
-
-        # Blend word semantics (0.72) and subword/morphological n-grams (0.28)
-        combined = np.concatenate([w_vec * 0.72, c_vec * 0.28]).astype(np.float32)
-        norm = float(np.linalg.norm(combined))
-        if norm > 0.0:
-            combined /= norm
-        return combined
+        return _encode_cached_readonly(canonical, self.word_dims, self.char_dims)
 
     @staticmethod
     def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
@@ -350,8 +374,52 @@ class CacheLookupResult:
     completion_tokens_est: int
 
 
+@dataclass
+class _HotCacheEntry:
+    """In-memory mirror of an active SQLite cache row for zero-I/O lookups."""
+
+    entry_id: int
+    exact_hash: str
+    response_text: str
+    provider: str
+    model: str
+    prompt_tokens_est: int
+    completion_tokens_est: int
+    expires_at: float
+    vector: np.ndarray
+
+
+class _ScopeVectorIndex:
+    """Contiguous float32 matrix + O(1) exact-hash index for a single model/system scope."""
+
+    def __init__(self, dim: int) -> None:
+        self.dim = dim
+        self.entries: list[_HotCacheEntry] = []
+        self.exact_map: dict[str, _HotCacheEntry] = {}
+        self.expires: np.ndarray = np.empty(0, dtype=np.float64)
+        self.matrix: np.ndarray = np.empty((0, dim), dtype=np.float32)
+
+    def rebuild_arrays(self) -> None:
+        self.exact_map = {e.exact_hash: e for e in self.entries}
+        if not self.entries:
+            self.expires = np.empty(0, dtype=np.float64)
+            self.matrix = np.empty((0, self.dim), dtype=np.float32)
+            return
+        self.expires = np.array([e.expires_at for e in self.entries], dtype=np.float64)
+        self.matrix = np.ascontiguousarray(
+            np.vstack([e.vector for e in self.entries]), dtype=np.float32
+        )
+
+    def prune_expired(self, now: float) -> bool:
+        if not self.entries or bool(np.all(self.expires > now)):
+            return False
+        self.entries = [e for e in self.entries if e.expires_at > now]
+        self.rebuild_arrays()
+        return True
+
+
 class SemanticCache:
-    """Persistent SQLite semantic cache supporting exact-hash and cosine-similarity hits."""
+    """Persistent SQLite semantic cache accelerated by an in-memory contiguous BLAS matrix index."""
 
     def __init__(
         self,
@@ -367,9 +435,11 @@ class SemanticCache:
         self.vectorizer = PromptVectorizer()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._scopes: dict[str, _ScopeVectorIndex] = {}
+        self._pending_hits: dict[int, int] = {}
 
     def _ensure_connected(self) -> sqlite3.Connection:
-        """Lazily open the SQLite connection and initialize schema under lock."""
+        """Lazily open the SQLite connection with high-throughput WAL/mmap pragmas."""
         if self._conn is not None:
             return self._conn
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -377,6 +447,9 @@ class SemanticCache:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-16000;")
+        conn.execute("PRAGMA mmap_size=67108864;")
         self._conn = conn
         self._init_schema(conn)
         return conn
@@ -426,6 +499,62 @@ class SemanticCache:
         raw = f"{scope_key}::{normalize_for_exact_hash(prompt)}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    def _get_or_load_scope_locked(
+        self, conn: sqlite3.Connection, scope_key: str, now: float
+    ) -> _ScopeVectorIndex:
+        idx = self._scopes.get(scope_key)
+        if idx is not None:
+            idx.prune_expired(now)
+            return idx
+
+        rows = conn.execute(
+            """
+            SELECT id, exact_hash, response_text, provider, model, embedding,
+                   prompt_tokens_est, completion_tokens_est, expires_at
+            FROM semantic_cache
+            WHERE scope_key = ? AND expires_at > ?
+            ORDER BY created_at ASC
+            """,
+            (scope_key, now),
+        ).fetchall()
+
+        idx = _ScopeVectorIndex(self.vectorizer.dim)
+        for r in rows:
+            vec = np.frombuffer(r[5], dtype=np.float32)
+            if vec.shape == (self.vectorizer.dim,):
+                idx.entries.append(
+                    _HotCacheEntry(
+                        entry_id=int(r[0]),
+                        exact_hash=str(r[1]),
+                        response_text=str(r[2]),
+                        provider=str(r[3]),
+                        model=str(r[4]),
+                        prompt_tokens_est=int(r[6]),
+                        completion_tokens_est=int(r[7]),
+                        expires_at=float(r[8]),
+                        vector=vec.copy(),
+                    )
+                )
+        idx.rebuild_arrays()
+        self._scopes[scope_key] = idx
+        return idx
+
+    def _flush_pending_hits_locked(self, conn: sqlite3.Connection) -> None:
+        if not self._pending_hits:
+            return
+        updates = [(inc, eid) for eid, inc in self._pending_hits.items()]
+        self._pending_hits.clear()
+        with conn:
+            conn.executemany(
+                "UPDATE semantic_cache SET hit_count = hit_count + ? WHERE id = ?",
+                updates,
+            )
+
+    def _record_hit_locked(self, conn: sqlite3.Connection, entry_id: int) -> None:
+        self._pending_hits[entry_id] = self._pending_hits.get(entry_id, 0) + 1
+        if len(self._pending_hits) >= 64:
+            self._flush_pending_hits_locked(conn)
+
     def lookup(
         self,
         prompt: str,
@@ -433,7 +562,7 @@ class SemanticCache:
         system_prompt: str = "",
         threshold: float | None = None,
     ) -> CacheLookupResult | None:
-        """Check exact-hash fast path first, then vectorized cosine similarity lookup."""
+        """Check in-memory O(1) exact-hash fast path first, then contiguous BLAS cosine lookup."""
         active_threshold = threshold if threshold is not None else self.default_threshold
         scope_key = self._make_scope_key(model, system_prompt)
         exact_hash = self._make_exact_hash(scope_key, prompt)
@@ -441,79 +570,41 @@ class SemanticCache:
 
         with self._lock:
             conn = self._ensure_connected()
+            scope_idx = self._get_or_load_scope_locked(conn, scope_key, now)
+            if not scope_idx.entries:
+                return None
 
-            # 1. Exact-hash fast path (O(1) indexed lookup; read-only on miss)
-            row = conn.execute(
-                """
-                SELECT id, response_text, provider, model, prompt_tokens_est, completion_tokens_est
-                FROM semantic_cache
-                WHERE exact_hash = ? AND scope_key = ? AND expires_at > ?
-                ORDER BY created_at DESC
-                LIMIT 1
-                """,
-                (exact_hash, scope_key, now),
-            ).fetchone()
-            if row is not None:
-                entry_id, resp, provider, cached_model, p_tok, c_tok = row
-                with conn:
-                    conn.execute(
-                        "UPDATE semantic_cache SET hit_count = hit_count + 1 WHERE id = ?",
-                        (entry_id,),
-                    )
+            # 1. Zero-I/O O(1) exact-hash fast path
+            exact_entry = scope_idx.exact_map.get(exact_hash)
+            if exact_entry is not None and exact_entry.expires_at > now:
+                self._record_hit_locked(conn, exact_entry.entry_id)
                 return CacheLookupResult(
-                    response_text=resp,
+                    response_text=exact_entry.response_text,
                     similarity=1.0,
                     exact_hit=True,
-                    provider=provider,
-                    model=cached_model,
-                    prompt_tokens_est=p_tok,
-                    completion_tokens_est=c_tok,
+                    provider=exact_entry.provider,
+                    model=exact_entry.model,
+                    prompt_tokens_est=exact_entry.prompt_tokens_est,
+                    completion_tokens_est=exact_entry.completion_tokens_est,
                 )
 
-            # 2. Vectorized semantic similarity lookup within same model/system scope
-            rows = conn.execute(
-                """
-                SELECT id, response_text, provider, model, embedding,
-                       prompt_tokens_est, completion_tokens_est
-                FROM semantic_cache
-                WHERE scope_key = ? AND expires_at > ?
-                """,
-                (scope_key, now),
-            ).fetchall()
-            if not rows:
-                return None
-
+            # 2. Contiguous float32 BLAS SGEMV cosine similarity lookup
             query_vec = self.vectorizer.encode(prompt)
-            valid_rows = []
-            vectors = []
-            for r in rows:
-                vec = np.frombuffer(r[4], dtype=np.float32)
-                if vec.shape == (self.vectorizer.dim,):
-                    valid_rows.append(r)
-                    vectors.append(vec)
-            if not vectors:
-                return None
-
-            matrix = np.vstack(vectors)
-            similarities = matrix @ query_vec
+            similarities = scope_idx.matrix @ query_vec
             best_idx = int(np.argmax(similarities))
             best_sim = float(np.clip(similarities[best_idx], -1.0, 1.0))
 
             if best_sim >= active_threshold:
-                best_row = valid_rows[best_idx]
-                with conn:
-                    conn.execute(
-                        "UPDATE semantic_cache SET hit_count = hit_count + 1 WHERE id = ?",
-                        (best_row[0],),
-                    )
+                best_entry = scope_idx.entries[best_idx]
+                self._record_hit_locked(conn, best_entry.entry_id)
                 return CacheLookupResult(
-                    response_text=best_row[1],
+                    response_text=best_entry.response_text,
                     similarity=round(best_sim, 4),
                     exact_hit=False,
-                    provider=best_row[2],
-                    model=best_row[3],
-                    prompt_tokens_est=best_row[5],
-                    completion_tokens_est=best_row[6],
+                    provider=best_entry.provider,
+                    model=best_entry.model,
+                    prompt_tokens_est=best_entry.prompt_tokens_est,
+                    completion_tokens_est=best_entry.completion_tokens_est,
                 )
             return None
 
@@ -528,24 +619,28 @@ class SemanticCache:
         completion_tokens_est: int = 0,
         ttl_seconds: int | None = None,
     ) -> None:
-        """Persist a redacted prompt/response pair and its embedding with TTL."""
+        """Persist a redacted prompt/response pair to SQLite and update the hot RAM index."""
         ttl = ttl_seconds if ttl_seconds is not None else self.ttl_seconds
         now = time.time()
         expires_at = now + ttl
         scope_key = self._make_scope_key(model, system_prompt)
         exact_hash = self._make_exact_hash(scope_key, prompt)
-        embedding = self.vectorizer.encode(prompt).tobytes()
+        vec = self.vectorizer.encode(prompt)
+        embedding = vec.tobytes()
 
         with self._lock:
             conn = self._ensure_connected()
+            self._flush_pending_hits_locked(conn)
+            evicted_any = False
             with conn:
-                conn.execute("DELETE FROM semantic_cache WHERE expires_at <= ?", (now,))
-                # Replace existing exact entry to keep cache clean
+                exp_cur = conn.execute("DELETE FROM semantic_cache WHERE expires_at <= ?", (now,))
+                if exp_cur.rowcount > 0:
+                    evicted_any = True
                 conn.execute(
                     "DELETE FROM semantic_cache WHERE exact_hash = ? AND scope_key = ?",
                     (exact_hash, scope_key),
                 )
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO semantic_cache (
                         exact_hash, scope_key, model, provider, prompt_text, response_text,
@@ -567,7 +662,7 @@ class SemanticCache:
                         expires_at,
                     ),
                 )
-                # Enforce max_entries cap (evict oldest entries)
+                new_id = int(cur.lastrowid or 0)
                 count = conn.execute("SELECT COUNT(*) FROM semantic_cache").fetchone()[0]
                 if count > self.max_entries:
                     overflow = count - self.max_entries
@@ -580,6 +675,32 @@ class SemanticCache:
                         """,
                         (overflow,),
                     )
+                    evicted_any = True
+
+            if evicted_any:
+                # Drop cached scopes so any evicted rows across scopes reload cleanly
+                self._scopes.clear()
+            elif scope_key in self._scopes:
+                scope_idx = self._scopes[scope_key]
+                scope_idx.entries = [
+                    e
+                    for e in scope_idx.entries
+                    if e.exact_hash != exact_hash and e.expires_at > now
+                ]
+                scope_idx.entries.append(
+                    _HotCacheEntry(
+                        entry_id=new_id,
+                        exact_hash=exact_hash,
+                        response_text=response_text,
+                        provider=provider,
+                        model=model,
+                        prompt_tokens_est=prompt_tokens_est,
+                        completion_tokens_est=completion_tokens_est,
+                        expires_at=expires_at,
+                        vector=vec,
+                    )
+                )
+                scope_idx.rebuild_arrays()
 
     def count(self) -> int:
         """Return count of active non-expired cache entries."""
@@ -587,13 +708,18 @@ class SemanticCache:
         with self._lock:
             conn = self._ensure_connected()
             with conn:
-                conn.execute("DELETE FROM semantic_cache WHERE expires_at <= ?", (now,))
+                cur = conn.execute("DELETE FROM semantic_cache WHERE expires_at <= ?", (now,))
+                if cur.rowcount > 0:
+                    for idx in self._scopes.values():
+                        idx.prune_expired(now)
             return int(conn.execute("SELECT COUNT(*) FROM semantic_cache").fetchone()[0])
 
     def clear(self) -> int:
-        """Remove all cache entries and return the number deleted."""
+        """Remove all cache entries from SQLite and clear the hot RAM index."""
         with self._lock:
             conn = self._ensure_connected()
+            self._pending_hits.clear()
+            self._scopes.clear()
             with conn:
                 cur = conn.execute("DELETE FROM semantic_cache")
             return int(cur.rowcount)
@@ -601,8 +727,10 @@ class SemanticCache:
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
+                self._flush_pending_hits_locked(self._conn)
                 self._conn.close()
                 self._conn = None
+            self._scopes.clear()
 
     def __enter__(self) -> SemanticCache:
         return self

@@ -88,6 +88,7 @@ class SentinelMetadata(BaseModel):
     toxicity_score: float = 0.0
     cache_hit: bool = False
     cache_similarity: float | None = None
+    coalesced: bool = False
     provider: str
     latency_ms: float
     estimated_cost_usd: float = 0.0

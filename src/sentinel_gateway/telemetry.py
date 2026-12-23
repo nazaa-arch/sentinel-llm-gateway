@@ -1,4 +1,4 @@
-"""SQLite observability store, FinOps metrics aggregation, and sliding-window rate limiter."""
+"""SQLite observability store with O(1) FinOps aggregator and sliding-window rate limiter."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ import numpy as np
 
 from sentinel_gateway.providers import estimate_cost_usd
 from sentinel_gateway.schemas import AuditRecord, MetricsSummary
+
+_LATENCY_WINDOW_SIZE = 4096
 
 
 class SlidingWindowRateLimiter:
@@ -68,15 +70,31 @@ class SlidingWindowRateLimiter:
 
 
 class TelemetryStore:
-    """SQLite audit log and real-time gateway observability aggregator."""
+    """SQLite audit log with O(1) incremental metrics and ring-buffer percentile tracking."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
 
+        # Incremental O(1) metrics state (hydrated from SQLite once on connect)
+        self._hydrated = False
+        self._total_requests = 0
+        self._blocked_requests = 0
+        self._warned_requests = 0
+        self._redacted_requests = 0
+        self._allowed_requests = 0
+        self._cache_hits = 0
+        self._total_pii_redacted = 0
+        self._latency_sum_ms = 0.0
+        self._total_cost_usd = 0.0
+        self._saved_cost_usd = 0.0
+        self._provider_breakdown: dict[str, int] = {}
+        self._recent_latencies: deque[float] = deque(maxlen=_LATENCY_WINDOW_SIZE)
+        self._cached_summary: MetricsSummary | None = None
+
     def _ensure_connected(self) -> sqlite3.Connection:
-        """Lazily open the SQLite connection and initialize schema under lock."""
+        """Lazily open the SQLite connection, initialize schema, and hydrate O(1) counters."""
         if self._conn is not None:
             return self._conn
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,8 +102,12 @@ class TelemetryStore:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-16000;")
+        conn.execute("PRAGMA mmap_size=67108864;")
         self._conn = conn
         self._init_schema(conn)
+        self._hydrate_aggregates_locked(conn)
         return conn
 
     def initialize(self) -> None:
@@ -125,6 +147,53 @@ class TelemetryStore:
                 "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs (action_taken);"
             )
 
+    def _hydrate_aggregates_locked(self, conn: sqlite3.Connection) -> None:
+        if self._hydrated:
+            return
+        agg = conn.execute(
+            """
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN action_taken = 'block' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action_taken = 'warn' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action_taken = 'redact' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action_taken = 'allow' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(cache_hit), 0),
+                COALESCE(SUM(pii_count), 0),
+                COALESCE(SUM(latency_ms), 0.0),
+                COALESCE(SUM(estimated_cost_usd), 0.0),
+                COALESCE(SUM(estimated_cost_saved_usd), 0.0)
+            FROM audit_logs
+            """
+        ).fetchone()
+        if agg is not None:
+            self._total_requests = int(agg[0])
+            self._blocked_requests = int(agg[1])
+            self._warned_requests = int(agg[2])
+            self._redacted_requests = int(agg[3])
+            self._allowed_requests = int(agg[4])
+            self._cache_hits = int(agg[5])
+            self._total_pii_redacted = int(agg[6])
+            self._latency_sum_ms = float(agg[7])
+            self._total_cost_usd = float(agg[8])
+            self._saved_cost_usd = float(agg[9])
+
+        self._provider_breakdown = {
+            str(prov): int(cnt)
+            for prov, cnt in conn.execute(
+                "SELECT provider, COUNT(*) FROM audit_logs GROUP BY provider"
+            ).fetchall()
+        }
+        lat_rows = conn.execute(
+            "SELECT latency_ms FROM audit_logs ORDER BY id DESC LIMIT ?",
+            (_LATENCY_WINDOW_SIZE,),
+        ).fetchall()
+        self._recent_latencies.clear()
+        for r in reversed(lat_rows):
+            self._recent_latencies.append(float(r[0]))
+        self._hydrated = True
+        self._cached_summary = None
+
     def record(
         self,
         *,
@@ -142,7 +211,7 @@ class TelemetryStore:
         action_taken: str,
         redacted_prompt_preview: str,
     ) -> int:
-        """Insert a single redacted audit record and return its row ID."""
+        """Insert a single redacted audit record and update O(1) counters."""
         timestamp = datetime.now(UTC).isoformat()
         inferred_cost = estimate_cost_usd(model, prompt_tokens_est, completion_tokens_est)
         if cache_hit:
@@ -155,6 +224,7 @@ class TelemetryStore:
             actual_cost = inferred_cost
             saved_cost = 0.0
 
+        rounded_lat = round(latency_ms, 3)
         preview = redacted_prompt_preview.replace("\n", " ").strip()[:180]
         with self._lock:
             conn = self._ensure_connected()
@@ -173,7 +243,7 @@ class TelemetryStore:
                         timestamp,
                         provider,
                         model,
-                        round(latency_ms, 3),
+                        rounded_lat,
                         prompt_tokens_est,
                         completion_tokens_est,
                         actual_cost,
@@ -188,72 +258,83 @@ class TelemetryStore:
                         preview,
                     ),
                 )
-            return int(cur.lastrowid)
+            # Incremental O(1) in-memory update
+            self._total_requests += 1
+            if action_taken == "block":
+                self._blocked_requests += 1
+            elif action_taken == "warn":
+                self._warned_requests += 1
+            elif action_taken == "redact":
+                self._redacted_requests += 1
+            elif action_taken == "allow":
+                self._allowed_requests += 1
+            if cache_hit:
+                self._cache_hits += 1
+            self._total_pii_redacted += pii_count
+            self._latency_sum_ms += rounded_lat
+            self._total_cost_usd += actual_cost
+            self._saved_cost_usd += saved_cost
+            self._provider_breakdown[provider] = self._provider_breakdown.get(provider, 0) + 1
+            self._recent_latencies.append(rounded_lat)
+            self._cached_summary = None
+            return int(cur.lastrowid or 0)
 
     def get_metrics(self) -> MetricsSummary:
-        """Compute live p50/p95 latency, cache hit rate, block rate, and FinOps savings."""
+        """Return live p50/p95 latency, cache hit rate, block rate, and FinOps savings in O(1)."""
         with self._lock:
-            conn = self._ensure_connected()
-            rows = conn.execute(
-                """
-                SELECT provider, latency_ms, estimated_cost_usd, estimated_cost_saved_usd,
-                       cache_hit, pii_count, action_taken
-                FROM audit_logs
-                """
-            ).fetchall()
+            self._ensure_connected()
+            if self._cached_summary is not None:
+                return self._cached_summary
 
-        total = len(rows)
-        if total == 0:
-            return MetricsSummary(
-                total_requests=0,
-                blocked_requests=0,
-                warned_requests=0,
-                redacted_requests=0,
-                allowed_requests=0,
-                cache_hits=0,
-                cache_hit_rate=0.0,
-                guardrail_block_rate=0.0,
-                total_pii_redacted=0,
-                p50_latency_ms=0.0,
-                p95_latency_ms=0.0,
-                avg_latency_ms=0.0,
-                total_estimated_cost_usd=0.0,
-                estimated_cost_saved_usd=0.0,
-                provider_breakdown={},
+            total = self._total_requests
+            if total == 0:
+                summary = MetricsSummary(
+                    total_requests=0,
+                    blocked_requests=0,
+                    warned_requests=0,
+                    redacted_requests=0,
+                    allowed_requests=0,
+                    cache_hits=0,
+                    cache_hit_rate=0.0,
+                    guardrail_block_rate=0.0,
+                    total_pii_redacted=0,
+                    p50_latency_ms=0.0,
+                    p95_latency_ms=0.0,
+                    avg_latency_ms=0.0,
+                    total_estimated_cost_usd=0.0,
+                    estimated_cost_saved_usd=0.0,
+                    provider_breakdown={},
+                )
+                self._cached_summary = summary
+                return summary
+
+            latencies = np.fromiter(
+                self._recent_latencies,
+                dtype=np.float64,
+                count=len(self._recent_latencies),
             )
+            p50, p95 = np.percentile(latencies, [50, 95]) if latencies.size > 0 else (0.0, 0.0)
+            non_blocked = max(1, total - self._blocked_requests)
 
-        latencies = np.array([r[1] for r in rows], dtype=np.float64)
-        blocked = sum(1 for r in rows if r[6] == "block")
-        warned = sum(1 for r in rows if r[6] == "warn")
-        redacted = sum(1 for r in rows if r[6] == "redact")
-        allowed = sum(1 for r in rows if r[6] == "allow")
-        cache_hits = sum(1 for r in rows if r[4] == 1)
-        non_blocked = max(1, total - blocked)
-        total_pii = sum(int(r[5]) for r in rows)
-        total_cost = sum(float(r[2]) for r in rows)
-        saved_cost = sum(float(r[3]) for r in rows)
-
-        provider_breakdown: dict[str, int] = {}
-        for r in rows:
-            provider_breakdown[r[0]] = provider_breakdown.get(r[0], 0) + 1
-
-        return MetricsSummary(
-            total_requests=total,
-            blocked_requests=blocked,
-            warned_requests=warned,
-            redacted_requests=redacted,
-            allowed_requests=allowed,
-            cache_hits=cache_hits,
-            cache_hit_rate=round(cache_hits / non_blocked, 4),
-            guardrail_block_rate=round(blocked / total, 4),
-            total_pii_redacted=total_pii,
-            p50_latency_ms=round(float(np.percentile(latencies, 50)), 2),
-            p95_latency_ms=round(float(np.percentile(latencies, 95)), 2),
-            avg_latency_ms=round(float(np.mean(latencies)), 2),
-            total_estimated_cost_usd=round(total_cost, 6),
-            estimated_cost_saved_usd=round(saved_cost, 6),
-            provider_breakdown=provider_breakdown,
-        )
+            summary = MetricsSummary(
+                total_requests=total,
+                blocked_requests=self._blocked_requests,
+                warned_requests=self._warned_requests,
+                redacted_requests=self._redacted_requests,
+                allowed_requests=self._allowed_requests,
+                cache_hits=self._cache_hits,
+                cache_hit_rate=round(self._cache_hits / non_blocked, 4),
+                guardrail_block_rate=round(self._blocked_requests / total, 4),
+                total_pii_redacted=self._total_pii_redacted,
+                p50_latency_ms=round(float(p50), 2),
+                p95_latency_ms=round(float(p95), 2),
+                avg_latency_ms=round(self._latency_sum_ms / total, 2),
+                total_estimated_cost_usd=round(self._total_cost_usd, 6),
+                estimated_cost_saved_usd=round(self._saved_cost_usd, 6),
+                provider_breakdown=dict(self._provider_breakdown),
+            )
+            self._cached_summary = summary
+            return summary
 
     def get_recent_audits(
         self,

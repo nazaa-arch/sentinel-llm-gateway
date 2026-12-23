@@ -2,6 +2,20 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [1.2.0] - 2026-12-24 (`update`)
+
+### Added
+- **OpenAI-Compatible SSE Streaming (`stream: true`):** Full `text/event-stream` (`chat.completion.chunk` + `data: [DONE]`) support across `local-demo`, `ollama`, `gemini` (`:streamGenerateContent?alt=sse`), `openai`, and instant SSE replay on Semantic Cache hits.
+- **Chunk-Boundary Streaming PII Restorer (`StreamingPIIRestorer`):** Deterministic state machine that buffers partial `<...>` placeholders across arbitrary SSE token chunks so `restore_pii=True` works reliably during real-time streaming without leaking raw PII upstream or into cache/audit storage.
+- **Single-Flight Request Coalescing (`X-Sentinel-Cache: COALESCED`):** Concurrent identical cold-cache requests share a single in-flight upstream `asyncio.Future`, preventing thundering-herd stampedes and duplicate token spend.
+- **Automated Hot-Path Micro-Benchmark Suite (`eval/run_perf_benchmark.py`):** Measures p50/p95/p99 latency (µs) and throughput (ops/s) across PII, guardrails, semantic cache, and telemetry (`eval/perf_report.json`).
+
+### Changed
+- **In-Memory Contiguous `float32` BLAS Semantic Cache & Zero `scikit-learn` Overhead:** Replaced SciPy sparse `HashingVectorizer` with a C-speed `zlib.crc32` multi-view (`word` + `char_wb` 3–5) L2-normalized `float32` encoder, `@lru_cache` query embedding cache, per-scope O(1) RAM exact-hash map (~`6.6 µs`), pre-stacked C-contiguous `float32` BLAS `SGEMV` cosine search (~`29 µs` across 250 entries, ~30x faster), and batched SQLite `hit_count` flushes. Removes `scikit-learn` (~150 MB smaller footprint) while maintaining `1.0000` F1 across all 110 evaluation cases.
+- **Persistent Upstream HTTP/TLS Connection Pool:** `ProviderRouter` now maintains a shared `httpx.AsyncClient` keep-alive pool (`max_connections=100`, `max_keepalive_connections=32`) closed cleanly in FastAPI `lifespan`.
+- **O(1) Incremental Telemetry & Prometheus Metrics:** `TelemetryStore` hydrates totals once from SQLite on startup and maintains O(1) in-memory counters + a bounded 4,096-sample latency ring buffer (~`0.23 µs` per `/metrics` read, >10,000x faster than SQL table scans).
+- **PII & Guardrails Fast-Paths + Zero Redundant Passes:** Character-class pre-filters on `PIIRedactor` (~`1.4 µs` on clean text, 9.2x faster), cached compiled vault restoration regex, ASCII/leetspeak fast-bypasses + thread-safe bounded LRU cache on `GuardrailEngine`, and eliminated duplicate redaction/guardrail passes in `/v1/guard/inspect` and single-turn `/v1/chat/completions`.
+
 ## [1.1.0] - 2026-12-24 (`update`)
 
 ### Added

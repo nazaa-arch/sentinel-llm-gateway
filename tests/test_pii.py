@@ -7,6 +7,7 @@ import pytest
 from sentinel_gateway.pii import (
     PIIRedactor,
     PIIVault,
+    StreamingPIIRestorer,
     luhn_check,
     validate_indonesian_nik,
 )
@@ -137,3 +138,19 @@ class TestPIIRedactorAndVault:
         restored, count = result.vault.restore(result.redacted_text)
         assert count == 1
         assert restored == text
+
+    def test_streaming_pii_restorer_handles_split_chunk_boundaries(self) -> None:
+        vault = PIIVault()
+        ph1 = vault.register("NIK", "3174051508950002")
+        ph2 = vault.register("EMAIL", "rina@company.co.id")
+        raw_stream = f"Halo {ph1}, konfirmasi telah dikirim ke {ph2} (<3 terima kasih)."
+
+        # Feed character-by-character (worst-case chunk splitting across '<' and '>')
+        restorer = StreamingPIIRestorer(vault)
+        emitted = [restorer.push(ch) for ch in raw_stream]
+        emitted.append(restorer.flush())
+        assert "".join(emitted) == (
+            "Halo 3174051508950002, konfirmasi telah dikirim ke rina@company.co.id "
+            "(<3 terima kasih)."
+        )
+        assert restorer.restored_count == 2

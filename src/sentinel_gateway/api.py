@@ -1,8 +1,10 @@
-"""FastAPI application exposing OpenAI-compatible gateway endpoints and interactive Web UI."""
+"""FastAPI application exposing OpenAI-compatible gateway endpoints, SSE streaming, and Web UI."""
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import logging
 import time
 import uuid
@@ -13,18 +15,19 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from sentinel_gateway import __version__
-from sentinel_gateway.cache import SemanticCache
+from sentinel_gateway.cache import SemanticCache, normalize_for_exact_hash
 from sentinel_gateway.config import PolicyMode, Settings, get_settings
 from sentinel_gateway.guardrails import GuardrailsEngine
-from sentinel_gateway.pii import PIIRedactor, PIIVault
+from sentinel_gateway.pii import PIIRedactor, PIIVault, StreamingPIIRestorer
 from sentinel_gateway.providers import (
     ProviderRouter,
     _format_safe_provider_error,
     estimate_cost_usd,
     estimate_messages_tokens,
+    estimate_tokens,
 )
 from sentinel_gateway.schemas import (
     AuditRecord,
@@ -78,6 +81,39 @@ def _serialize_signals(signals: list) -> list[GuardSignalOut]:
     ]
 
 
+def _format_sse_chunk(
+    completion_id: str,
+    created: int,
+    model: str,
+    *,
+    role: str | None = None,
+    content: str | None = None,
+    finish_reason: str | None = None,
+    sentinel: dict | None = None,
+) -> str:
+    delta: dict[str, str] = {}
+    if role is not None:
+        delta["role"] = role
+    if content is not None:
+        delta["content"] = content
+    payload: dict[str, object] = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+    if sentinel is not None:
+        payload["sentinel"] = sentinel
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 def create_app(
     settings: Settings | None = None,
     simulated_demo_latency_ms: float = 12.0,
@@ -108,6 +144,7 @@ def create_app(
         try:
             yield
         finally:
+            await router.aclose()
             cache.close()
             telemetry.close()
 
@@ -147,7 +184,6 @@ def create_app(
                 return await call_next(request)
 
             auth_header = request.headers.get("authorization", "")
-            token = ""
             if auth_header.lower().startswith("bearer "):
                 token = auth_header[7:].strip()
             else:
@@ -252,17 +288,10 @@ def create_app(
         started = time.perf_counter()
         policy: PolicyMode = payload.policy_mode or cfg.policy_mode
 
-        pii_result = redactor.redact(payload.text)
         guard_eval = guardrails.evaluate(payload.text, policy_mode=policy)
-
-        if payload.redact_pii:
-            output_text = (
-                redactor.redact(guard_eval.sanitized_text).redacted_text
-                if guard_eval.action == "redact"
-                else pii_result.redacted_text
-            )
-        else:
-            output_text = guard_eval.sanitized_text
+        base_text = guard_eval.sanitized_text if guard_eval.action == "redact" else payload.text
+        pii_result = redactor.redact(base_text)
+        output_text = pii_result.redacted_text if payload.redact_pii else guard_eval.sanitized_text
 
         action = guard_eval.action
         if action == "allow" and payload.redact_pii and pii_result.entities:
@@ -291,7 +320,7 @@ def create_app(
         payload: ChatCompletionRequest,
         request: Request,
         response: Response,
-    ) -> ChatCompletionResponse | JSONResponse:
+    ) -> Response:
         started = time.perf_counter()
 
         # 1. Per-client sliding-window rate limiting
@@ -306,21 +335,6 @@ def create_app(
                         "message": f"Rate limit exceeded ({cfg.rate_limit_rpm} requests/minute).",
                         "type": "rate_limit_exceeded",
                         "code": "rate_limit_exceeded",
-                    }
-                },
-            )
-
-        if payload.stream:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": {
-                        "message": (
-                            "Streaming responses (stream=true) are not supported by this "
-                            "gateway version. Set stream=false."
-                        ),
-                        "type": "invalid_request_error",
-                        "code": "streaming_not_supported",
                     }
                 },
             )
@@ -355,15 +369,17 @@ def create_app(
         )
 
         # 2. Extract user and tool prompt text for guardrail & PII analysis
-        inspected_contents = [m.content for m in payload.messages if m.role in ("user", "tool")]
+        inspected_msgs = [m for m in payload.messages if m.role in ("user", "tool")]
         combined_user_text = (
-            "\n".join(inspected_contents) if inspected_contents else payload.messages[-1].content
+            "\n".join(m.content for m in inspected_msgs)
+            if inspected_msgs
+            else payload.messages[-1].content
         )
         system_prompt = "\n".join(m.content for m in payload.messages if m.role == "system")
 
         guard_eval = guardrails.evaluate(combined_user_text, policy_mode=policy_mode)
 
-        # 3. Always scan PII so audit logs and semantic cache never store raw sensitive values
+        # 3. Scan PII once per message so audit logs & cache never store raw sensitive values
         vault = PIIVault()
         all_pii_entities = []
         redacted_messages: list[ChatMessage] = []
@@ -371,11 +387,14 @@ def create_app(
 
         for msg in payload.messages:
             if msg.role in ("user", "tool"):
-                candidate_text = (
-                    guardrails.evaluate(msg.content, policy_mode=policy_mode).sanitized_text
-                    if guard_eval.action == "redact"
-                    else msg.content
-                )
+                if guard_eval.action == "redact":
+                    if len(inspected_msgs) == 1:
+                        candidate_text = guard_eval.sanitized_text
+                    else:
+                        msg_eval = guardrails.evaluate(msg.content, policy_mode=policy_mode)
+                        candidate_text = msg_eval.sanitized_text
+                else:
+                    candidate_text = msg.content
                 pii_res = redactor.redact(candidate_text, vault=vault)
                 all_pii_entities.extend(pii_res.entities)
                 redacted_user_parts.append(pii_res.redacted_text)
@@ -442,19 +461,199 @@ def create_app(
             "\n".join(redacted_user_parts) if redacted_user_parts else redacted_prompt_preview
         )
         can_use_cache = use_cache and (redact_pii or not all_pii_entities)
-        cache_hit = False
-        cache_similarity: float | None = None
         warnings = list(guard_eval.warnings)
 
-        if can_use_cache:
-            cached = cache.lookup(
+        cached = (
+            cache.lookup(
                 prompt=cache_key_prompt,
                 model=resolved_model,
                 system_prompt=system_prompt,
                 threshold=cache_threshold,
             )
-        else:
-            cached = None
+            if can_use_cache
+            else None
+        )
+
+        action_taken = guard_eval.action
+        if action_taken == "allow" and redact_pii and all_pii_entities:
+            action_taken = "redact"
+
+        # 6A. OpenAI-compatible Server-Sent Events (SSE) Streaming Path
+        if payload.stream:
+            completion_id = f"chatcmpl-sentinel-{uuid.uuid4().hex[:12]}"
+            created_ts = int(time.time())
+            should_restore = restore_pii and redact_pii and len(vault) > 0
+            restorer = StreamingPIIRestorer(vault)
+
+            if cached is not None:
+                sse_headers = {
+                    "X-Sentinel-Action": action_taken,
+                    "X-Sentinel-Cache": "HIT",
+                    "X-Sentinel-PII-Count": str(len(all_pii_entities)),
+                    "Cache-Control": "no-cache",
+                }
+
+                async def _cached_sse_stream() -> AsyncIterator[str]:
+                    yield _format_sse_chunk(
+                        completion_id, created_ts, cached.model, role="assistant"
+                    )
+                    text_out = cached.response_text
+                    if should_restore:
+                        text_out = restorer.push(text_out) + restorer.flush()
+                    if text_out:
+                        yield _format_sse_chunk(
+                            completion_id, created_ts, cached.model, content=text_out
+                        )
+                    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                    telemetry.record(
+                        provider=cached.provider,
+                        model=cached.model,
+                        latency_ms=elapsed_ms,
+                        prompt_tokens_est=cached.prompt_tokens_est,
+                        completion_tokens_est=cached.completion_tokens_est,
+                        cache_hit=True,
+                        cache_similarity=cached.similarity,
+                        pii_count=len(all_pii_entities),
+                        pii_types=pii_types,
+                        injection_score=guard_eval.injection_score,
+                        toxicity_score=guard_eval.toxicity_score,
+                        action_taken=action_taken,
+                        redacted_prompt_preview=redacted_prompt_preview,
+                    )
+                    yield _format_sse_chunk(
+                        completion_id,
+                        created_ts,
+                        cached.model,
+                        finish_reason="stop",
+                        sentinel={
+                            "action_taken": action_taken,
+                            "cache_hit": True,
+                            "cache_similarity": cached.similarity,
+                            "pii_detected": len(all_pii_entities),
+                            "pii_restored": restorer.restored_count > 0,
+                            "provider": cached.provider,
+                            "latency_ms": elapsed_ms,
+                        },
+                    )
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    _cached_sse_stream(),
+                    media_type="text/event-stream",
+                    headers=sse_headers,
+                )
+
+            try:
+                stream_prov, stream_model, stream_warn, fallback_used, chunk_iter = (
+                    await router.stream(
+                        messages=redacted_messages,
+                        requested_provider=req_provider,
+                        requested_model=payload.model,
+                        temperature=payload.temperature,
+                        max_tokens=payload.max_tokens,
+                    )
+                )
+            except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                safe_detail = _format_safe_provider_error(exc)
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "error": {
+                            "message": (
+                                f"Upstream provider '{resolved_provider}' failed "
+                                f"({safe_detail})."
+                            ),
+                            "type": "upstream_provider_error",
+                            "code": "upstream_unavailable",
+                        }
+                    },
+                )
+
+            if stream_warn:
+                warnings.append(stream_warn)
+
+            sse_headers = {
+                "X-Sentinel-Action": action_taken,
+                "X-Sentinel-Cache": "MISS",
+                "X-Sentinel-PII-Count": str(len(all_pii_entities)),
+                "Cache-Control": "no-cache",
+            }
+
+            async def _live_sse_stream() -> AsyncIterator[str]:
+                raw_chunks: list[str] = []
+                yield _format_sse_chunk(completion_id, created_ts, stream_model, role="assistant")
+                async for piece in chunk_iter:
+                    raw_chunks.append(piece)
+                    out_piece = restorer.push(piece) if should_restore else piece
+                    if out_piece:
+                        yield _format_sse_chunk(
+                            completion_id, created_ts, stream_model, content=out_piece
+                        )
+                if should_restore:
+                    tail = restorer.flush()
+                    if tail:
+                        yield _format_sse_chunk(
+                            completion_id, created_ts, stream_model, content=tail
+                        )
+
+                full_redacted_reply = "".join(raw_chunks)
+                p_tok = estimate_messages_tokens(redacted_messages)
+                c_tok = estimate_tokens(full_redacted_reply)
+
+                if can_use_cache and not fallback_used and full_redacted_reply:
+                    cache.store(
+                        prompt=cache_key_prompt,
+                        response_text=full_redacted_reply,
+                        model=resolved_model,
+                        provider=stream_prov,
+                        system_prompt=system_prompt,
+                        prompt_tokens_est=p_tok,
+                        completion_tokens_est=c_tok,
+                    )
+
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                telemetry.record(
+                    provider=stream_prov,
+                    model=stream_model,
+                    latency_ms=elapsed_ms,
+                    prompt_tokens_est=p_tok,
+                    completion_tokens_est=c_tok,
+                    cache_hit=False,
+                    cache_similarity=None,
+                    pii_count=len(all_pii_entities),
+                    pii_types=pii_types,
+                    injection_score=guard_eval.injection_score,
+                    toxicity_score=guard_eval.toxicity_score,
+                    action_taken=action_taken,
+                    redacted_prompt_preview=redacted_prompt_preview,
+                )
+                yield _format_sse_chunk(
+                    completion_id,
+                    created_ts,
+                    stream_model,
+                    finish_reason="stop",
+                    sentinel={
+                        "action_taken": action_taken,
+                        "cache_hit": False,
+                        "pii_detected": len(all_pii_entities),
+                        "pii_restored": restorer.restored_count > 0,
+                        "provider": stream_prov,
+                        "latency_ms": elapsed_ms,
+                        "warnings": warnings,
+                    },
+                )
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                _live_sse_stream(),
+                media_type="text/event-stream",
+                headers=sse_headers,
+            )
+
+        # 6B. Standard JSON Completion Path (with Single-Flight Stampede Coalescing)
+        cache_hit = False
+        cache_similarity: float | None = None
+        coalesced = False
 
         if cached is not None:
             cache_hit = True
@@ -465,6 +664,15 @@ def create_app(
             prompt_tokens = cached.prompt_tokens_est
             completion_tokens = cached.completion_tokens_est
         else:
+            coalesce_key: str | None = None
+            if can_use_cache:
+                raw_key = (
+                    f"{resolved_provider}::{resolved_model}::{payload.temperature}::"
+                    f"{payload.max_tokens}::{normalize_for_exact_hash(system_prompt)}::"
+                    f"{normalize_for_exact_hash(cache_key_prompt)}"
+                )
+                coalesce_key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
             try:
                 provider_result = await router.generate(
                     messages=redacted_messages,
@@ -472,6 +680,7 @@ def create_app(
                     requested_model=payload.model,
                     temperature=payload.temperature,
                     max_tokens=payload.max_tokens,
+                    coalesce_key=coalesce_key,
                 )
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                 safe_detail = _format_safe_provider_error(exc)
@@ -493,10 +702,11 @@ def create_app(
             actual_model = provider_result.model
             prompt_tokens = provider_result.prompt_tokens
             completion_tokens = provider_result.completion_tokens
+            coalesced = provider_result.coalesced
             if provider_result.warning:
                 warnings.append(provider_result.warning)
 
-            if can_use_cache and not provider_result.fallback_used:
+            if can_use_cache and not provider_result.fallback_used and not coalesced:
                 cache.store(
                     prompt=cache_key_prompt,
                     response_text=assistant_text,
@@ -507,21 +717,19 @@ def create_app(
                     completion_tokens_est=completion_tokens,
                 )
 
-        # 6. Optional reversible PII restoration on outgoing response
+        # 7. Optional reversible PII restoration on outgoing response
         pii_restored = False
         if restore_pii and redact_pii and len(vault) > 0:
             restored_text, restored_count = vault.restore(assistant_text)
             assistant_text = restored_text
             pii_restored = restored_count > 0
 
-        # 7. Finalize action & telemetry
-        action_taken = guard_eval.action
-        if action_taken == "allow" and redact_pii and all_pii_entities:
-            action_taken = "redact"
-
+        # 8. Finalize telemetry
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        est_cost = 0.0 if cache_hit else estimate_cost_usd(
-            actual_model, prompt_tokens, completion_tokens
+        est_cost = (
+            0.0
+            if (cache_hit or coalesced)
+            else estimate_cost_usd(actual_model, prompt_tokens, completion_tokens)
         )
 
         telemetry.record(
@@ -530,8 +738,8 @@ def create_app(
             latency_ms=elapsed_ms,
             prompt_tokens_est=prompt_tokens,
             completion_tokens_est=completion_tokens,
-            cache_hit=cache_hit,
-            cache_similarity=cache_similarity,
+            cache_hit=cache_hit or coalesced,
+            cache_similarity=1.0 if coalesced else cache_similarity,
             pii_count=len(all_pii_entities),
             pii_types=pii_types,
             injection_score=guard_eval.injection_score,
@@ -541,7 +749,9 @@ def create_app(
         )
 
         response.headers["X-Sentinel-Action"] = action_taken
-        response.headers["X-Sentinel-Cache"] = "HIT" if cache_hit else "MISS"
+        response.headers["X-Sentinel-Cache"] = (
+            "HIT" if cache_hit else ("COALESCED" if coalesced else "MISS")
+        )
         response.headers["X-Sentinel-PII-Count"] = str(len(all_pii_entities))
         response.headers["X-Sentinel-Latency-Ms"] = str(elapsed_ms)
 
@@ -570,6 +780,7 @@ def create_app(
                 toxicity_score=guard_eval.toxicity_score,
                 cache_hit=cache_hit,
                 cache_similarity=cache_similarity,
+                coalesced=coalesced,
                 provider=actual_provider,
                 latency_ms=elapsed_ms,
                 estimated_cost_usd=est_cost,

@@ -40,7 +40,9 @@ jobs:
         run: pytest -v
 
       - name: Run guardrail, PII, and semantic cache benchmarks
-        run: python eval/run_eval.py
+        run: |
+          python eval/run_eval.py
+          python eval/run_perf_benchmark.py
 
       - name: Validate Docker Compose syntax
         run: docker compose config -q
@@ -60,4 +62,10 @@ jobs:
               assert client.get('/health').json()['status'] == 'ok'
               assert client.get('/v1/models').status_code == 200
               assert client.get('/metrics').status_code == 200
+              stream_res = client.post(
+                  '/v1/chat/completions',
+                  json={'stream': True, 'messages': [{'role': 'user', 'content': 'Ping'}]},
+              )
+              assert stream_res.status_code == 200
+              assert 'data: [DONE]' in stream_res.text
           "

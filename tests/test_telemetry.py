@@ -76,6 +76,18 @@ class TestTelemetryStore:
         finally:
             store.close()
 
+        # Verify O(1) aggregate hydration from existing SQLite file after restart
+        reopened = TelemetryStore(db_path=tmp_path / "telemetry.db")
+        try:
+            hydrated = reopened.get_metrics()
+            assert hydrated.total_requests == 3
+            assert hydrated.blocked_requests == 1
+            assert hydrated.cache_hits == 1
+            assert hydrated.total_pii_redacted == 2
+            assert hydrated.p50_latency_ms == 2.0
+        finally:
+            reopened.close()
+
 
 class TestRateLimiter:
     def test_enforces_rpm_quota(self) -> None:

@@ -1,0 +1,61 @@
+{
+  "generated_at": "2026-12-23T22:57:38.587088+00:00",
+  "benchmarks": {
+    "pii_clean_fastpath": {
+      "iterations": 2000,
+      "mean_us": 1.41,
+      "p50_us": 1.4,
+      "p95_us": 1.5,
+      "p99_us": 1.6,
+      "ops_per_sec": 707363.7
+    },
+    "pii_multi_entity_vault": {
+      "iterations": 1000,
+      "mean_us": 37.1,
+      "p50_us": 36.5,
+      "p95_us": 39.9,
+      "p99_us": 49.02,
+      "ops_per_sec": 26955.8
+    },
+    "guardrails_cold_benign": {
+      "iterations": 1000,
+      "mean_us": 28.21,
+      "p50_us": 24.9,
+      "p95_us": 28.2,
+      "p99_us": 38.2,
+      "ops_per_sec": 35447.5
+    },
+    "guardrails_warm_lru": {
+      "iterations": 2000,
+      "mean_us": 1.0,
+      "p50_us": 0.9,
+      "p95_us": 1.0,
+      "p99_us": 1.4,
+      "ops_per_sec": 999900.0
+    },
+    "cache_exact_hit_250_entries": {
+      "iterations": 2000,
+      "mean_us": 6.56,
+      "p50_us": 6.3,
+      "p95_us": 7.1,
+      "p99_us": 10.9,
+      "ops_per_sec": 152447.2
+    },
+    "cache_blas_semantic_hit_250_entries": {
+      "iterations": 1500,
+      "mean_us": 29.28,
+      "p50_us": 27.8,
+      "p95_us": 35.5,
+      "p99_us": 60.34,
+      "ops_per_sec": 34157.4
+    },
+    "telemetry_o1_metrics_2500_rows": {
+      "iterations": 2000,
+      "mean_us": 0.23,
+      "p50_us": 0.2,
+      "p95_us": 0.3,
+      "p99_us": 0.3,
+      "ops_per_sec": 4439511.7
+    }
+  }
+}

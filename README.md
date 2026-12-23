@@ -15,10 +15,10 @@ flowchart LR
     Client["Client App / OpenAI SDK / Web UI"] --> RL["Sliding-Window Rate Limiter"]
     RL --> Guard["Multi-Layer Guardrails Engine<br/>(Unicode/Leet/Base64 + Noisy-OR Risk)"]
     Guard -->|"Block Policy Triggered"| Block["HTTP 403 + Audit Log"]
-    Guard -->|"Allowed / Warn / Redact"| PII["Indonesian & Global PII Redactor<br/>+ Ephemeral Reversible Vault"]
-    PII --> Cache{"SQLite Semantic Cache<br/>(Exact Hash + Cosine >= 0.86)"}
-    Cache -->|"Cache Hit"| Restore["Optional PII Restoration<br/>(restore_pii=True)"]
-    Cache -->|"Cache Miss"| Router["Async Multi-Provider Router"]
+    Guard -->|"Allowed / Warn / Redact"| PII["Indonesian & Global PII Redactor<br/>+ Streaming Reversible Vault"]
+    PII --> Cache{"In-Memory BLAS float32 Cache<br/>+ SQLite Backing (Cosine >= 0.86)"}
+    Cache -->|"Cache Hit (JSON / SSE Replay)"| Restore["Optional PII Restoration<br/>(Batch or Streaming SSE)"]
+    Cache -->|"Cache Miss"| Router["Async Multi-Provider Router<br/>(HTTP Pool + Single-Flight Coalescing)"]
     Router --> Demo["Local Demo Engine (Offline)"]
     Router --> Ollama["Ollama (/api/chat)"]
     Router --> Gemini["Google Gemini REST API"]
@@ -39,23 +39,25 @@ flowchart LR
    - **Indonesian NPWP**: Detects standard 15-digit formatted (`XX.XXX.XXX.X-XXX.XXX`) and keyword-anchored 15/16-digit NPWP.
    - **Indonesian Mobile Numbers**: Detects `+628...`, `628...`, and `08...` with operator prefix and length checks while rejecting order IDs, years, and currency values.
    - **Emails, Context-Anchored Bank Accounts (BCA/BRI/BNI/Mandiri/BSI/etc.), & `@mentions`**.
-   - **Reversible Vault**: Maps values deterministically (`<NIK_1>`, `<PHONE_1>`, `<EMAIL_1>`, `<CARD_1>`, `<NPWP_1>`) so raw PII never reaches the upstream LLM, semantic cache, or SQLite audit logs, while optionally restoring placeholders in the response (`restore_pii=True`).
+   - **Reversible & Streaming Vault**: Maps values deterministically (`<NIK_1>`, `<PHONE_1>`, `<EMAIL_1>`, `<CARD_1>`, `<NPWP_1>`) so raw PII never reaches the upstream LLM, semantic cache, or SQLite audit logs, while optionally restoring placeholders in JSON responses or across arbitrary SSE chunk boundaries via `StreamingPIIRestorer`.
+   - **O(1) Clean-Text Fast Paths**: Character-class pre-filters skip regex scanning when no `@` or multi-digit spans exist (~`1.4 µs` / >`700k ops/s`).
 
 2. **Bilingual Prompt Injection, Obfuscation & Toxicity Guardrails (`src/sentinel_gateway/guardrails.py`)**
-   - De-obfuscation pipeline: **Unicode NFKC + zero-width stripping + Cyrillic/Greek homoglyph folding**, **leetspeak normalization**, and **recursive Base64 payload decoding**.
+   - De-obfuscation pipeline: **ASCII fast-bypass**, **Unicode NFKC + zero-width stripping + Cyrillic/Greek homoglyph folding**, **leetspeak normalization**, and **recursive Base64 payload decoding**, backed by a thread-safe bounded LRU evaluation cache (~`1.0 µs` warm / ~`28 µs` cold).
    - Weighted bilingual (English & Indonesian) rule sets covering instruction override, DAN/Developer Mode jailbreaks, system-prompt & secret exfiltration, chat delimiter spoofing (`<|im_start|>system`, `<<SYS>>`), tool/shell injection, and toxicity/harm.
    - **Noisy-OR probabilistic risk aggregation** (`1 - prod(1 - w_i)`) with defensive/educational context dampening to prevent false positives on security Q&A.
    - Four configurable enforcement modes: `block`, `redact`, `warn`, and `allow`.
 
-3. **SQLite Semantic Cache (`src/sentinel_gateway/cache.py`)**
-   - **O(1) Exact-Hash Fast Path** (`SHA-256` scoped by model + system prompt).
-   - **Multi-View Dense Vectorization**: Combines bilingual boilerplate/synonym canonicalization with L2-normalized word unigrams (`0.72`) and subword `char_wb` 3–5 n-grams (`0.28`) via `scikit-learn` `HashingVectorizer` + vectorized NumPy cosine similarity (`threshold=0.86` default) with TTL expiration and LRU/count pruning.
+3. **In-Memory BLAS `float32` + SQLite Semantic Cache (`src/sentinel_gateway/cache.py`)**
+   - **O(1) In-Memory Exact-Hash Index** (`SHA-256` scoped by model + system prompt, ~`6.5 µs` hit latency).
+   - **C-Speed CRC32 Multi-View Vectorizer & BLAS `SGEMV` Search**: Zero `scikit-learn` / SciPy runtime dependency (~150 MB lighter image). Combines bilingual boilerplate/synonym canonicalization with L2-normalized word unigrams (`0.72`) and subword `char_wb` 3–5 n-grams (`0.28`) hashed via C-level `zlib.crc32` into pre-stacked C-contiguous `float32` RAM matrices (`matrix @ query_vec`, ~`29 µs` semantic search across 250 entries) with batched SQLite WAL persistence, TTL expiration, and LRU pruning.
 
-4. **Multi-Provider Async Router (`src/sentinel_gateway/providers.py`)**
-   - Runs **100% offline out-of-the-box** using the deterministic `local-demo` engine, or seamlessly routes to **Ollama**, **Google Gemini**, and **OpenAI** via `httpx.AsyncClient` with configurable timeout and graceful fallback.
+4. **High-Throughput Multi-Provider Router, SSE Streaming & Single-Flight (`src/sentinel_gateway/providers.py`)**
+   - **OpenAI-Compatible SSE Streaming (`stream: true`)**: Real-time `text/event-stream` (`chat.completion.chunk` + `data: [DONE]`) across `local-demo`, **Ollama**, **Google Gemini** (`:streamGenerateContent?alt=sse`), **OpenAI**, and instant SSE cache replay, with chunk-boundary-safe `StreamingPIIRestorer`.
+   - **Persistent HTTP/TLS Connection Pool & Single-Flight Stampede Protection**: Reuses a lifecycle-managed `httpx.AsyncClient` keep-alive pool (`max_connections=100`, `max_keepalive_connections=32`) and coalesces concurrent identical cold-cache misses (`X-Sentinel-Cache: COALESCED`) into a single upstream LLM call.
 
-5. **Observability, FinOps Telemetry & Dark-Mode Web Console (`src/sentinel_gateway/telemetry.py`, `src/sentinel_gateway/static/index.html`)**
-   - Tracks p50/p95 latency, cache hit rate, guardrail block rate, PII entity counts, and estimated USD cost saved in SQLite WAL mode.
+5. **O(1) Observability, FinOps Telemetry & Dark-Mode Web Console (`src/sentinel_gateway/telemetry.py`, `src/sentinel_gateway/static/index.html`)**
+   - **O(1) Incremental Metrics (`~0.23 µs` / >`4.4M ops/s`)**: Hydrates aggregate counters once from SQLite on startup and maintains incremental counters + a bounded 4,096-sample latency ring buffer in RAM so `/v1/metrics` and Prometheus `/metrics` never run full-table scans.
    - Interactive Web UI served at `/` with **Chat Playground**, **Live Guardrails & PII Inspector**, and **Real-Time Telemetry & Audit Dashboard**, plus OpenAPI Swagger docs at `/docs`.
 
 ---
@@ -137,6 +139,20 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
+### OpenAI-Compatible SSE Streaming (`stream: true`)
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "stream": true,
+    "messages": [
+      {"role": "user", "content": "Halo, konfirmasi email rina@company.co.id dalam satu kalimat."}
+    ],
+    "sentinel_options": {"redact_pii": true, "restore_pii": true}
+  }'
+```
+
 ### Dry-Run Guardrails & PII Inspection
 
 ```bash
@@ -173,12 +189,24 @@ curl -X POST http://127.0.0.1:8000/v1/guard/inspect \
 |---|---:|---:|---:|---:|---:|---|
 | **Indonesian & Global PII Redaction** (incl. 15 negative non-PII traps) | 40 | **1.0000** | **1.0000** | **1.0000** | **0.0000** | 36/36 entities, 0 FP |
 | **Bilingual Prompt Injection & Toxicity** (25 adversarial + 21 benign EN/ID) | 46 | **1.0000** | **1.0000** | **1.0000** | **0.0000** | 100% curated accuracy |
-| **Semantic Cache** (`threshold=0.86`, 14 paraphrases + 10 distinct pairs) | 24 | **1.0000** | **1.0000** | **1.0000** | **0.0000** | 14/14 hits, 0 FP (`0.9714` vs `0.0593` cosine) |
+| **Semantic Cache** (`threshold=0.86`, 14 paraphrases + 10 distinct pairs) | 24 | **1.0000** | **1.0000** | **1.0000** | **0.0000** | 14/14 hits, 0 FP (`0.9709` vs `0.0377` cosine) |
 
 Key semantic cache separation metrics from [`eval/latest_report.json`](eval/latest_report.json):
-- Average paraphrase cosine similarity: **`0.9714`**
-- Average distinct-query cosine similarity: **`0.0593`** (`0.9121` separation margin)
-- Per-request latency varies by host CPU load (sub-millisecond on idle hosts; exact run timings are written to `eval/latest_report.json`).
+- Average paraphrase cosine similarity: **`0.9709`**
+- Average distinct-query cosine similarity: **`0.0377`** (`0.9332` separation margin)
+- Per-request cache-hit latency averages **`~0.083 ms`** (reproducible via `python eval/run_eval.py`).
+
+### Hot-Path Micro-Benchmarks (`v1.1.0` vs `v1.2.0`)
+
+Reproducible via `python eval/run_perf_benchmark.py` (persisted in [`eval/perf_report.json`](eval/perf_report.json)):
+
+| Hot-Path Operation | `v1.1.0` Mean | `v1.2.0` Mean | `v1.2.0` Throughput | Speedup |
+|---|---:|---:|---:|---:|
+| **PII Redactor (Clean Text Fast-Path)** | `13.00 µs` | **`1.41 µs`** | `~707k ops/s` | **9.2x** |
+| **Guardrails Engine (Cold / Warm LRU)** | `30.50 µs` | **`28.21 µs` / `1.00 µs`** | `~35k / ~1.0M ops/s` | **1.1x / 30.5x** |
+| **Semantic Cache (Exact Hash Hit)** | `37.50 µs` | **`6.56 µs`** | `~152k ops/s` | **5.7x** |
+| **Semantic Cache (Vector Cosine Search)** | `873.90 µs` (100 rows) | **`29.28 µs`** (250 rows) | `~34k ops/s` | **~30x** |
+| **Telemetry & Prometheus Summary (`O(1)`)** | `2,500.60 µs` (2k rows) | **`0.23 µs`** (2.5k rows) | `~4.4M ops/s` | **>10,000x** |
 
 ### Benchmarking with Live LLMs (Ollama / Gemini / OpenAI)
 
@@ -192,15 +220,16 @@ To measure end-to-end semantic cache speedups against a live LLM (where uncached
 ruff check src tests eval
 pytest -v
 python eval/run_eval.py
+python eval/run_perf_benchmark.py
 ```
 
 ---
 
 ## Engineering Trade-Offs & Production Notes
 
-- **Multi-View Hashing Vectorizer vs. Neural Bi-Encoders (Semantic Cache)**:
-  - *Choice*: Stateless L2-normalized word + `char_wb` (3–5) `HashingVectorizer` with bilingual boilerplate/synonym canonicalization in SQLite.
-  - *Trade-off*: Achieves low-millisecond lookup latency, zero GPU/model download overhead, and strong same-language paraphrase recall in English and Indonesian. However, it will not align cross-lingual paraphrases (e.g., an English query hitting an Indonesian cache entry) as effectively as a multilingual neural encoder (`bge-m3` / `text-embedding-3-small`) backed by `pgvector` or Redis Vector Search.
+- **C-Speed CRC32 Multi-View Vectorizer + Contiguous `float32` BLAS Index vs. Neural Bi-Encoders**:
+  - *Choice*: Stateless L2-normalized word + `char_wb` (3–5) CRC32 feature hashing into pre-stacked C-contiguous `float32` NumPy matrices (`SGEMV` dot product) with bilingual boilerplate/synonym canonicalization and SQLite WAL persistence — zero `scikit-learn` or PyTorch dependency.
+  - *Trade-off*: Achieves ~`29 µs` semantic search latency, ~150 MB smaller container footprint, zero GPU/model download overhead, and strong same-language paraphrase recall in English and Indonesian. However, it will not align cross-lingual paraphrases (e.g., an English query hitting an Indonesian cache entry) as effectively as a multilingual neural encoder (`bge-m3` / `text-embedding-3-small`) backed by `pgvector` or Redis Vector Search.
 - **Noisy-OR Multi-Layer Rules + De-obfuscation vs. Fine-Tuned Classifier Guardrails**:
   - *Choice*: Fast deterministic de-obfuscation (Unicode/homoglyph/leetspeak/Base64) combined with weighted bilingual regex surfaces and Noisy-OR probability aggregation.
   - *Trade-off*: Runs in sub-millisecond to low-millisecond latency with deterministic auditability and zero hallucination risk. In high-threat enterprise production, this layer should act as a **fast L1 filter** in front of an asynchronous L2 fine-tuned prompt-guard classifier (e.g., Llama Guard / DeBERTa injection model) for subtle, novel indirect prompt injections.

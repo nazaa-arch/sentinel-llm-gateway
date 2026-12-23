@@ -1,11 +1,14 @@
-"""Multi-provider async LLM router (local-demo, Ollama, Google Gemini, OpenAI)."""
+"""High-throughput async LLM router with connection pooling, single-flight, and SSE streaming."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
@@ -59,6 +62,19 @@ def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) ->
     return round(cost, 6)
 
 
+@asynccontextmanager
+async def _borrow_http_client(
+    shared_client: httpx.AsyncClient | None,
+    timeout: float,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Yield shared persistent ``httpx.AsyncClient`` if available, else an ephemeral one."""
+    if shared_client is not None:
+        yield shared_client
+        return
+    async with httpx.AsyncClient(timeout=timeout) as temp_client:
+        yield temp_client
+
+
 @dataclass(frozen=True)
 class ProviderResult:
     """Normalized response returned by any upstream LLM adapter."""
@@ -69,6 +85,7 @@ class ProviderResult:
     prompt_tokens: int
     completion_tokens: int
     fallback_used: bool = False
+    coalesced: bool = False
     warning: str | None = None
 
 
@@ -78,16 +95,11 @@ class LocalDemoProvider:
     def __init__(self, simulated_latency_ms: float = 12.0) -> None:
         self.simulated_latency_ms = simulated_latency_ms
 
-    async def complete(
+    def _synthesize_reply(
         self,
         messages: list[ChatMessage],
-        model: str,
-        temperature: float = 0.2,
         max_tokens: int | None = 512,
-    ) -> ProviderResult:
-        if self.simulated_latency_ms > 0:
-            await asyncio.sleep(self.simulated_latency_ms / 1000.0)
-
+    ) -> str:
         user_messages = [m.content for m in messages if m.role == "user"]
         latest = user_messages[-1] if user_messages else messages[-1].content
         lower = latest.lower()
@@ -170,7 +182,20 @@ class LocalDemoProvider:
 
         if max_tokens is not None and len(reply) > max_tokens * 5:
             reply = reply[: max_tokens * 5].rstrip() + "..."
+        return reply
 
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+    ) -> ProviderResult:
+        del temperature
+        if self.simulated_latency_ms > 0:
+            await asyncio.sleep(self.simulated_latency_ms / 1000.0)
+
+        reply = self._synthesize_reply(messages, max_tokens=max_tokens)
         prompt_tokens = estimate_messages_tokens(messages)
         completion_tokens = estimate_tokens(reply)
         return ProviderResult(
@@ -181,13 +206,39 @@ class LocalDemoProvider:
             completion_tokens=completion_tokens,
         )
 
+    async def stream_complete(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+    ) -> AsyncIterator[str]:
+        del model, temperature
+        reply = self._synthesize_reply(messages, max_tokens=max_tokens)
+        words = reply.split(" ")
+        step = 3
+        delay = (self.simulated_latency_ms / 1000.0) / max(1, math.ceil(len(words) / step))
+        for idx in range(0, len(words), step):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            piece = " ".join(words[idx : idx + step])
+            if idx + step < len(words):
+                piece += " "
+            yield piece
+
 
 class OllamaProvider:
     """Async adapter for local Ollama ``/api/chat`` REST API."""
 
-    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 30.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._client = client
 
     async def complete(
         self,
@@ -205,7 +256,7 @@ class OllamaProvider:
         if max_tokens is not None:
             payload["options"]["num_predict"] = max_tokens
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with _borrow_http_client(self._client, self.timeout) as client:
             resp = await client.post(f"{self.base_url}/api/chat", json=payload)
             resp.raise_for_status()
             data = resp.json()
@@ -221,21 +272,56 @@ class OllamaProvider:
             completion_tokens=completion_tokens,
         )
 
-
-class GeminiProvider:
-    """Async adapter for Google Gemini ``generateContent`` REST API."""
-
-    def __init__(self, api_key: str, timeout: float = 30.0) -> None:
-        self.api_key = api_key
-        self.timeout = timeout
-
-    async def complete(
+    async def stream_complete(
         self,
         messages: list[ChatMessage],
         model: str,
         temperature: float = 0.2,
         max_tokens: int | None = 512,
-    ) -> ProviderResult:
+    ) -> AsyncIterator[str]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "stream": True,
+            "options": {"temperature": temperature},
+        }
+        if max_tokens is not None:
+            payload["options"]["num_predict"] = max_tokens
+
+        async with (
+            _borrow_http_client(self._client, self.timeout) as client,
+            client.stream("POST", f"{self.base_url}/api/chat", json=payload) as resp,
+        ):
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.strip():
+                    continue
+                chunk = json.loads(line)
+                delta = (chunk.get("message") or {}).get("content") or ""
+                if delta:
+                    yield delta
+
+
+class GeminiProvider:
+    """Async adapter for Google Gemini ``generateContent`` & ``streamGenerateContent`` APIs."""
+
+    def __init__(
+        self,
+        api_key: str,
+        timeout: float = 30.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.timeout = timeout
+        self._client = client
+
+    @staticmethod
+    def _build_payload(
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
+    ) -> dict[str, Any]:
         if not _GEMINI_MODEL_RE.fullmatch(model):
             raise ValueError("Invalid Gemini model identifier")
 
@@ -260,7 +346,16 @@ class GeminiProvider:
             payload["generationConfig"]["maxOutputTokens"] = max_tokens
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(system_parts)}]}
+        return payload
 
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+    ) -> ProviderResult:
+        payload = self._build_payload(messages, model, temperature, max_tokens)
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent"
@@ -269,7 +364,7 @@ class GeminiProvider:
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with _borrow_http_client(self._client, self.timeout) as client:
             resp = await client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
@@ -288,14 +383,59 @@ class GeminiProvider:
             completion_tokens=completion_tokens,
         )
 
+    async def stream_complete(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+    ) -> AsyncIterator[str]:
+        payload = self._build_payload(messages, model, temperature, max_tokens)
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:streamGenerateContent?alt=sse"
+        )
+        headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
+        async with (
+            _borrow_http_client(self._client, self.timeout) as client,
+            client.stream("POST", url, json=payload, headers=headers) as resp,
+        ):
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                data = json.loads(raw)
+                candidates = data.get("candidates") or []
+                parts = (
+                    ((candidates[0].get("content") or {}).get("parts") or [])
+                    if candidates
+                    else []
+                )
+                delta = "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
+                if delta:
+                    yield delta
+
 
 class OpenAIProvider:
     """Async adapter for OpenAI and OpenAI-compatible ``/v1/chat/completions`` endpoints."""
 
-    def __init__(self, api_key: str, base_url: str, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        timeout: float = 30.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._client = client
 
     async def complete(
         self,
@@ -316,7 +456,7 @@ class OpenAIProvider:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with _borrow_http_client(self._client, self.timeout) as client:
             resp = await client.post(
                 f"{self.base_url}/chat/completions", json=payload, headers=headers
             )
@@ -336,6 +476,45 @@ class OpenAIProvider:
             completion_tokens=completion_tokens,
         )
 
+    async def stream_complete(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+    ) -> AsyncIterator[str]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        async with (
+            _borrow_http_client(self._client, self.timeout) as client,
+            client.stream(
+                "POST", f"{self.base_url}/chat/completions", json=payload, headers=headers
+            ) as resp,
+        ):
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    break
+                data = json.loads(raw)
+                choices = data.get("choices") or []
+                delta = ((choices[0].get("delta") or {}).get("content") or "") if choices else ""
+                if delta:
+                    yield delta
+
 
 def _format_safe_provider_error(exc: Exception) -> str:
     """Return a sanitized error summary that never leaks API keys, URLs, or stack traces."""
@@ -351,11 +530,32 @@ def _format_safe_provider_error(exc: Exception) -> str:
 
 
 class ProviderRouter:
-    """Routes completion calls to the selected LLM provider with optional local-demo fallback."""
+    """Routes calls over a pooled AsyncClient with single-flight coalescing & SSE streaming."""
 
     def __init__(self, settings: Settings, simulated_demo_latency_ms: float = 12.0) -> None:
         self.settings = settings
         self.local_demo = LocalDemoProvider(simulated_latency_ms=simulated_demo_latency_ms)
+        self._http_client: httpx.AsyncClient | None = None
+        self._inflight: dict[str, asyncio.Future[ProviderResult]] = {}
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            limits = httpx.Limits(
+                max_connections=100,
+                max_keepalive_connections=32,
+                keepalive_expiry=30.0,
+            )
+            self._http_client = httpx.AsyncClient(
+                timeout=self.settings.provider_timeout_seconds,
+                limits=limits,
+            )
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """Close persistent HTTP connection pool cleanly on application shutdown."""
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
 
     def resolve_provider_and_model(
         self,
@@ -397,30 +597,33 @@ class ProviderRouter:
                 )
         return models
 
-    async def generate(
+    async def _dispatch_once(
         self,
         messages: list[ChatMessage],
-        requested_provider: ProviderName | None = None,
-        requested_model: str | None = None,
-        temperature: float = 0.2,
-        max_tokens: int | None = 512,
+        provider: ProviderName,
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
     ) -> ProviderResult:
-        """Dispatch request to upstream provider with graceful fallback if enabled."""
-        provider, model = self.resolve_provider_and_model(requested_provider, requested_model)
         if provider == "local-demo":
             return await self.local_demo.complete(messages, model, temperature, max_tokens)
 
+        client = self._get_http_client()
         try:
             if provider == "ollama":
                 adapter = OllamaProvider(
-                    self.settings.ollama_base_url, self.settings.provider_timeout_seconds
+                    self.settings.ollama_base_url,
+                    self.settings.provider_timeout_seconds,
+                    client=client,
                 )
                 return await adapter.complete(messages, model, temperature, max_tokens)
             if provider == "gemini":
                 if not self.settings.gemini_api_key:
                     raise RuntimeError("SENTINEL_GEMINI_API_KEY is not configured")
                 adapter_g = GeminiProvider(
-                    self.settings.gemini_api_key, self.settings.provider_timeout_seconds
+                    self.settings.gemini_api_key,
+                    self.settings.provider_timeout_seconds,
+                    client=client,
                 )
                 return await adapter_g.complete(messages, model, temperature, max_tokens)
             if provider == "openai":
@@ -430,6 +633,7 @@ class ProviderRouter:
                     self.settings.openai_api_key,
                     self.settings.openai_base_url,
                     self.settings.provider_timeout_seconds,
+                    client=client,
                 )
                 return await adapter_o.complete(messages, model, temperature, max_tokens)
         except Exception as exc:
@@ -452,3 +656,118 @@ class ProviderRouter:
             )
 
         return await self.local_demo.complete(messages, model, temperature, max_tokens)
+
+    async def generate(
+        self,
+        messages: list[ChatMessage],
+        requested_provider: ProviderName | None = None,
+        requested_model: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+        coalesce_key: str | None = None,
+    ) -> ProviderResult:
+        """Dispatch request to upstream provider with optional single-flight stampede protection."""
+        provider, model = self.resolve_provider_and_model(requested_provider, requested_model)
+        if not coalesce_key:
+            return await self._dispatch_once(messages, provider, model, temperature, max_tokens)
+
+        existing = self._inflight.get(coalesce_key)
+        if existing is not None:
+            shared = await existing
+            return replace(shared, coalesced=True)
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[ProviderResult] = loop.create_future()
+        self._inflight[coalesce_key] = fut
+        try:
+            res = await self._dispatch_once(messages, provider, model, temperature, max_tokens)
+            fut.set_result(res)
+            return res
+        except Exception as exc:
+            fut.set_exception(exc)
+            raise
+        finally:
+            self._inflight.pop(coalesce_key, None)
+
+    async def stream(
+        self,
+        messages: list[ChatMessage],
+        requested_provider: ProviderName | None = None,
+        requested_model: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+    ) -> tuple[str, str, str | None, bool, AsyncIterator[str]]:
+        """Prepare an async chunk stream: (provider, model, warning, fallback_used, iter)."""
+        provider, model = self.resolve_provider_and_model(requested_provider, requested_model)
+        if provider == "local-demo":
+            return (
+                "local-demo",
+                model,
+                None,
+                False,
+                self.local_demo.stream_complete(messages, model, temperature, max_tokens),
+            )
+
+        client = self._get_http_client()
+        try:
+            if provider == "ollama":
+                raw_iter = OllamaProvider(
+                    self.settings.ollama_base_url,
+                    self.settings.provider_timeout_seconds,
+                    client=client,
+                ).stream_complete(messages, model, temperature, max_tokens)
+            elif provider == "gemini":
+                if not self.settings.gemini_api_key:
+                    raise RuntimeError("SENTINEL_GEMINI_API_KEY is not configured")
+                raw_iter = GeminiProvider(
+                    self.settings.gemini_api_key,
+                    self.settings.provider_timeout_seconds,
+                    client=client,
+                ).stream_complete(messages, model, temperature, max_tokens)
+            elif provider == "openai":
+                if not self.settings.openai_api_key:
+                    raise RuntimeError("SENTINEL_OPENAI_API_KEY is not configured")
+                raw_iter = OpenAIProvider(
+                    self.settings.openai_api_key,
+                    self.settings.openai_base_url,
+                    self.settings.provider_timeout_seconds,
+                    client=client,
+                ).stream_complete(messages, model, temperature, max_tokens)
+            else:
+                raw_iter = self.local_demo.stream_complete(
+                    messages, model, temperature, max_tokens
+                )
+
+            # Prime first chunk so connection/auth errors trigger clean fallback before HTTP 200 SSE
+            aiter = raw_iter.__aiter__()
+            first_chunk = await aiter.__anext__()
+
+            async def _chained() -> AsyncIterator[str]:
+                yield first_chunk
+                async for piece in aiter:
+                    yield piece
+
+            return provider, model, None, False, _chained()
+        except StopAsyncIteration:
+
+            async def _empty() -> AsyncIterator[str]:
+                if False:
+                    yield ""
+
+            return provider, model, None, False, _empty()
+        except Exception as exc:
+            if not self.settings.fallback_to_local_demo:
+                raise
+            warn = (
+                f"Upstream provider '{provider}' unavailable "
+                f"({_format_safe_provider_error(exc)}); fell back to local-demo."
+            )
+            return (
+                "local-demo",
+                "sentinel-demo-v1",
+                warn,
+                True,
+                self.local_demo.stream_complete(
+                    messages, "sentinel-demo-v1", temperature, max_tokens
+                ),
+            )

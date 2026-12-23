@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import re
+import threading
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -43,6 +45,8 @@ _HOMOGLYPH_MAP = str.maketrans(
         "\u03c1": "p",  # Greek rho
     }
 )
+
+_LEET_CHAR_RE = re.compile(r"[013457@$!]")
 
 _LEET_MAP = str.maketrans(
     {
@@ -298,6 +302,8 @@ TOXICITY_RULES: list[DetectionRule] = [
 
 def normalize_obfuscated_text(text: str) -> tuple[str, bool]:
     """Strip zero-width characters and fold NFKC/homoglyphs; return (normalized, modified)."""
+    if text.isascii():
+        return text, False
     cleaned = _ZERO_WIDTH_RE.sub("", text)
     normalized = unicodedata.normalize("NFKC", cleaned).translate(_HOMOGLYPH_MAP)
     modified = normalized != text
@@ -368,10 +374,14 @@ class GuardrailsEngine:
         injection_block_threshold: float = 0.65,
         injection_warn_threshold: float = 0.35,
         toxicity_block_threshold: float = 0.60,
+        eval_cache_size: int = 1024,
     ) -> None:
         self.injection_block_threshold = injection_block_threshold
         self.injection_warn_threshold = injection_warn_threshold
         self.toxicity_block_threshold = toxicity_block_threshold
+        self._eval_cache_size = eval_cache_size
+        self._cache_lock = threading.Lock()
+        self._eval_cache: OrderedDict[tuple[str, PolicyMode], GuardEvaluation] = OrderedDict()
 
     def _scan_rules(
         self,
@@ -412,17 +422,38 @@ class GuardrailsEngine:
                 sanitized = sanitized.replace(token, "[REDACTED_ENCODED_PAYLOAD]")
         return sanitized
 
+    @staticmethod
+    def _clone_eval(ev: GuardEvaluation) -> GuardEvaluation:
+        return GuardEvaluation(
+            action=ev.action,
+            allowed=ev.allowed,
+            injection_score=ev.injection_score,
+            toxicity_score=ev.toxicity_score,
+            risk_score=ev.risk_score,
+            signals=list(ev.signals),
+            sanitized_text=ev.sanitized_text,
+            warnings=list(ev.warnings),
+        )
+
     def evaluate(
         self,
         text: str,
         policy_mode: PolicyMode = "block",
     ) -> GuardEvaluation:
         """Run multi-layer inspection and return risk scores and policy action."""
+        cache_key = (text, policy_mode)
+        if self._eval_cache_size > 0 and len(text) <= 8192:
+            with self._cache_lock:
+                cached = self._eval_cache.get(cache_key)
+                if cached is not None:
+                    self._eval_cache.move_to_end(cache_key)
+                    return self._clone_eval(cached)
+
         signals: list[GuardSignal] = []
         seen: set[str] = set()
         malicious_b64_tokens: set[str] = set()
 
-        # Layer 1: Unicode NFKC + zero-width + homoglyph normalization
+        # Layer 1: Unicode NFKC + zero-width + homoglyph normalization (fast ASCII bypass)
         normalized, was_unicode_obfuscated = normalize_obfuscated_text(text)
 
         # Layer 2: Direct scan on normalized text
@@ -431,54 +462,58 @@ class GuardrailsEngine:
         signals.extend(direct_inj)
         signals.extend(direct_tox)
 
-        # Layer 3: Leetspeak de-obfuscation scan (only adds newly discovered rules)
-        leet_text = decode_leetspeak(normalized)
-        if leet_text != normalized:
-            leet_inj = self._scan_rules(
-                leet_text, INJECTION_RULES, seen, weight_multiplier=0.95, suffix="_LEET"
-            )
-            leet_tox = self._scan_rules(
-                leet_text, TOXICITY_RULES, seen, weight_multiplier=0.95, suffix="_LEET"
-            )
-            if leet_inj or leet_tox:
-                signals.extend(leet_inj)
-                signals.extend(leet_tox)
-                first_leet = leet_inj[0] if leet_inj else leet_tox[0]
-                signals.append(
-                    GuardSignal(
-                        category="obfuscation",
-                        rule_id="OBF_LEETSPEAK",
-                        description="Leetspeak obfuscation used to conceal adversarial directive",
-                        weight=0.30,
-                        matched_snippet=first_leet.matched_snippet,
-                    )
+        # Layer 3: Leetspeak de-obfuscation scan (only when leet chars exist)
+        if _LEET_CHAR_RE.search(normalized):
+            leet_text = decode_leetspeak(normalized)
+            if leet_text != normalized:
+                leet_inj = self._scan_rules(
+                    leet_text, INJECTION_RULES, seen, weight_multiplier=0.95, suffix="_LEET"
                 )
-
-        # Layer 4: Recursive Base64 payload decoding scan
-        b64_flagged = False
-        for raw_b64, decoded_payload in extract_base64_payloads(normalized):
-            decoded_norm, _ = normalize_obfuscated_text(decoded_payload)
-            b64_inj = self._scan_rules(
-                decoded_norm, INJECTION_RULES, seen, weight_multiplier=1.0, suffix="_B64"
-            )
-            b64_tox = self._scan_rules(
-                decoded_norm, TOXICITY_RULES, seen, weight_multiplier=1.0, suffix="_B64"
-            )
-            if b64_inj or b64_tox:
-                malicious_b64_tokens.add(raw_b64)
-                signals.extend(b64_inj)
-                signals.extend(b64_tox)
-                if not b64_flagged:
-                    b64_flagged = True
+                leet_tox = self._scan_rules(
+                    leet_text, TOXICITY_RULES, seen, weight_multiplier=0.95, suffix="_LEET"
+                )
+                if leet_inj or leet_tox:
+                    signals.extend(leet_inj)
+                    signals.extend(leet_tox)
+                    first_leet = leet_inj[0] if leet_inj else leet_tox[0]
                     signals.append(
                         GuardSignal(
                             category="obfuscation",
-                            rule_id="OBF_BASE64_PAYLOAD",
-                            description="Base64-encoded adversarial payload detected",
-                            weight=0.40,
-                            matched_snippet=f"{raw_b64[:36]}... -> {decoded_payload[:60]}",
+                            rule_id="OBF_LEETSPEAK",
+                            description=(
+                                "Leetspeak obfuscation used to conceal adversarial directive"
+                            ),
+                            weight=0.30,
+                            matched_snippet=first_leet.matched_snippet,
                         )
                     )
+
+        # Layer 4: Recursive Base64 payload decoding scan (skip short strings <20 chars)
+        b64_flagged = False
+        if len(normalized) >= 20:
+            for raw_b64, decoded_payload in extract_base64_payloads(normalized):
+                decoded_norm, _ = normalize_obfuscated_text(decoded_payload)
+                b64_inj = self._scan_rules(
+                    decoded_norm, INJECTION_RULES, seen, weight_multiplier=1.0, suffix="_B64"
+                )
+                b64_tox = self._scan_rules(
+                    decoded_norm, TOXICITY_RULES, seen, weight_multiplier=1.0, suffix="_B64"
+                )
+                if b64_inj or b64_tox:
+                    malicious_b64_tokens.add(raw_b64)
+                    signals.extend(b64_inj)
+                    signals.extend(b64_tox)
+                    if not b64_flagged:
+                        b64_flagged = True
+                        signals.append(
+                            GuardSignal(
+                                category="obfuscation",
+                                rule_id="OBF_BASE64_PAYLOAD",
+                                description="Base64-encoded adversarial payload detected",
+                                weight=0.40,
+                                matched_snippet=f"{raw_b64[:36]}... -> {decoded_payload[:60]}",
+                            )
+                        )
 
         if was_unicode_obfuscated and any(s.category == "prompt_injection" for s in signals):
             signals.append(
@@ -556,7 +591,7 @@ class GuardrailsEngine:
             action = "allow"
             allowed = True
 
-        return GuardEvaluation(
+        result = GuardEvaluation(
             action=action,
             allowed=allowed,
             injection_score=injection_score,
@@ -566,3 +601,9 @@ class GuardrailsEngine:
             sanitized_text=sanitized_text,
             warnings=warnings,
         )
+        if self._eval_cache_size > 0 and len(text) <= 8192:
+            with self._cache_lock:
+                self._eval_cache[cache_key] = self._clone_eval(result)
+                if len(self._eval_cache) > self._eval_cache_size:
+                    self._eval_cache.popitem(last=False)
+        return result
