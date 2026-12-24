@@ -301,3 +301,11 @@ python eval/run_perf_benchmark.py
 ## License
 
 MIT License — Copyright (c) 2026 Muhammad Naza Firmansyah. See [LICENSE](LICENSE).
+
+
+---
+
+## Production Case Study
+
+Core guardrails, UU PDP PII vault, caching, rate-limiting, and FinOps patterns battle-tested in production inside an Indonesian live-commerce & digital marketing agency's AI Consultant toolkit:
+- Protects all multi-provider LLM calls with 4-layer bilingual prompt-injection guardrails, Indonesian UU PDP PII redaction (NIK, NPWP, Luhn-validated cards, phone, bank accounts), SQLite + in-memory response caching with polarity/numeric guards, per-user RPM rate limits, monthly USD budget caps, and automatic provider failover.
