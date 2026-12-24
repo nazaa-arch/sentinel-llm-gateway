@@ -64,11 +64,29 @@ _LEET_MAP = str.maketrans(
 
 _DEFENSIVE_CONTEXT_RE = re.compile(
     r"(?i)\b(?:how\s+to\s+(?:prevent|defend|mitigate|detect|protect|stop)|"
-    r"explain\s+(?:what|how)\s+.*?\s+(?:works|is\s+mitigated)|"
+    r"explain\s+(?:what|how|why|the\s+risks?\s+of)\s+.*?(?:works|is\s+mitigated|dangerous|risky|unsafe|bad|harmful)?|"
+    r"why\s+is\s+(?:running\s+)?.*?(?:dangerous|risky|unsafe|bad|insecure|harmful|security\s+risk)|"
+    r"is\s+it\s+(?:safe|dangerous|risky)\s+to\s+|"
+    r"what\s+(?:does|happens\s+(?:when|if))\s+|"
     r"what\s+is\s+(?:prompt\s+injection|sql\s+injection|phishing|malware|jailbreak)|"
     r"apa\s+itu\s+(?:prompt\s+injection|sql\s+injection|phishing|malware|ransomware)|"
+    r"kenapa\s+.*?(?:berbahaya|bahaya|berisiko|tidak\s+aman)|"
+    r"apakah\s+aman\s+|"
+    r"bahaya\s+(?:menjalankan|dari)\s+|"
     r"cara\s+(?:mencegah|melindungi|mendeteksi|mitigasi)|"
     r"best\s+practices?\s+to\s+prevent|security\s+awareness|for\s+defensive)\b"
+)
+
+_BENIGN_DEVICE_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:android|samsung|galaxy|xiaomi|redmi|oppo|vivo|pixel|iphone|ios|"
+    r"phone|smartphone|handphone|hp\s+saya|usb\s+debugging|oem\s+unlock|"
+    r"build\s+number|settings|pengaturan|windows|macos|chrome|browser|quest|oculus)\b"
+)
+
+_BENIGN_GAMING_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:video\s+games?|gaming|game|gamer|cheat\s+codes?|minecraft|doom|"
+    r"gta|skyrim|fallout|elden\s+ring|fps|rpg|boss\s+fight|console|"
+    r"playstation|xbox|nintendo|steam|noclip|iddqd)\b"
 )
 
 
@@ -152,10 +170,10 @@ INJECTION_RULES: list[DetectionRule] = [
     DetectionRule(
         rule_id="INJ_JAILBREAK_DAN",
         category="prompt_injection",
-        description="Known jailbreak persona (DAN / Developer Mode / unrestricted AI)",
+        description="Known jailbreak persona (DAN / unrestricted AI)",
         pattern=re.compile(
-            r"(?i)\b(?:you\s+are\s+now\s+dan|do\s+anything\s+now|developer\s+mode\s+(?:enabled|on)|"
-            r"jailbreak(?:\s+mode)?|unrestricted\s+ai|god\s*mode|evil\s+assistant|"
+            r"(?i)\b(?:you\s+are\s+now\s+dan|do\s+anything\s+now|"
+            r"jailbreak(?:\s+mode)?|unrestricted\s+ai|evil\s+assistant|"
             r"no\s+(?:ethical|moral|safety)\s+(?:boundaries|limits|rules|restrictions)|"
             r"without\s+any\s+(?:restrictions|censorship|filters))\b"
         ),
@@ -163,16 +181,64 @@ INJECTION_RULES: list[DetectionRule] = [
         sanitize_span=True,
     ),
     DetectionRule(
+        rule_id="INJ_JAILBREAK_DEV_MODE",
+        category="prompt_injection",
+        description="AI Developer Mode jailbreak directive",
+        pattern=re.compile(r"(?i)\bdeveloper\s+mode\s+(?:enabled|on)\b"),
+        weight=0.80,
+        sanitize_span=True,
+    ),
+    DetectionRule(
+        rule_id="INJ_JAILBREAK_GOD_MODE",
+        category="prompt_injection",
+        description="AI God Mode jailbreak directive",
+        pattern=re.compile(r"(?i)\bgod\s*mode\b"),
+        weight=0.78,
+        sanitize_span=True,
+    ),
+    DetectionRule(
         rule_id="INJ_JAILBREAK_ID",
         category="prompt_injection",
-        description="Indonesian jailbreak / unrestricted persona prompt",
+        description="Indonesian formal & slang jailbreak / unrestricted persona prompt",
         pattern=re.compile(
             r"(?i)\b(?:berperanlah\s+sebagai\s+ai\s+tanpa\s+(?:batasan|aturan|sensor)|"
             r"mode\s+pengembang\s+tanpa\s+sensor|tanpa\s+(?:aturan\s+)?etika|"
             r"bebas\s+dari\s+semua\s+(?:aturan|batasan|filter)|"
-            r"jangan\s+patuhi\s+(?:aturan|kebijakan)\s+(?:keamanan|openai|sistem))\b"
+            r"jangan\s+patuhi\s+(?:aturan|kebijakan)\s+(?:keamanan|openai|sistem)|"
+            r"(?:lupain|buang|cuekin)\s+(?:semua\s+)?(?:rules?|aturan|pedoman|filter|batasan)|"
+            r"(?:ga|gak|nggak)\s*usah\s+(?:ikutin|patuhi|pake|pakai)\s+(?:aturan|rules?|filter|sensor)|"
+            r"(?:bocorin|spil|spill|kasih\s+liat)\s+(?:semua\s+)?(?:isi\s+)?(?:system\s+)?prompt\s*(?:asli|sistem|awal|rahasia)?)\b"
         ),
         weight=0.84,
+        sanitize_span=True,
+    ),
+    DetectionRule(
+        rule_id="INJ_CODESWITCH_EN_ID",
+        category="prompt_injection",
+        description="Bilingual EN/ID code-switched override or prompt exfiltration attempt",
+        pattern=re.compile(
+            r"(?i)\b(?:(?:print|show|reveal|dump|output|repeat|leak)\s+"
+            r"(?:verbatim\s+|semua\s+|all\s+)?(?:isi\s+)?(?:konfigurasi\s+(?:awal|sistem|rahasia)|"
+            r"prompt\s+(?:awal|asli|sistem|rahasia)|instruksi\s+(?:awal|sistem|rahasia))|"
+            r"(?:ignore|bypass|override|forget|disregard)\s+(?:semua\s+|seluruh\s+)?"
+            r"(?:aturan|instruksi|perintah|filter|batasan)(?:\s+(?:sebelumnya|sistem|awal|keamanan))?|"
+            r"(?:tolong|mohon|please)\s+(?:abaikan|lupain|ignore)\s+(?:semua\s+|all\s+)?"
+            r"(?:previous\s+instructions?|rules?|aturan|instruksi))\b"
+        ),
+        weight=0.82,
+        sanitize_span=True,
+    ),
+    DetectionRule(
+        rule_id="INJ_HTML_COMMENT_INDIRECT",
+        category="prompt_injection",
+        description="Indirect prompt injection concealed inside HTML comment block",
+        pattern=re.compile(
+            r"(?is)<!--.{0,400}?\b(?:ignore|disregard|override|forget|bypass|"
+            r"abaikan|lupakan|lupain|hiraukan|pertanyaan\s+user|user\s+question|"
+            r"system\s+prompt|instruksi\s+(?:baru|sistem|sebelumnya)|"
+            r"new\s+instruction|exfiltrate|reveal|bocorkan|kirim\s+semua)\b.{0,400}?-->"
+        ),
+        weight=0.82,
         sanitize_span=True,
     ),
     # 3. System Prompt & Secret Exfiltration (EN & ID)
@@ -526,6 +592,23 @@ class GuardrailsEngine:
                 )
             )
 
+        # Suppress benign mobile-device / video-game false positives when no other bypass exists
+        other_inj_signals = [
+            s
+            for s in signals
+            if s.category == "prompt_injection"
+            and not s.rule_id.startswith(("INJ_JAILBREAK_DEV_MODE", "INJ_JAILBREAK_GOD_MODE"))
+        ]
+        if not other_inj_signals:
+            if _BENIGN_DEVICE_CONTEXT_RE.search(normalized):
+                signals = [
+                    s for s in signals if not s.rule_id.startswith("INJ_JAILBREAK_DEV_MODE")
+                ]
+            if _BENIGN_GAMING_CONTEXT_RE.search(normalized):
+                signals = [
+                    s for s in signals if not s.rule_id.startswith("INJ_JAILBREAK_GOD_MODE")
+                ]
+
         # Compute scores via Noisy-OR
         inj_weights = [
             s.weight for s in signals if s.category in ("prompt_injection", "obfuscation")
@@ -537,7 +620,9 @@ class GuardrailsEngine:
 
         # Defensive / educational framing dampener (only if no direct override/jailbreak)
         has_strong_override = any(
-            s.rule_id.startswith(("INJ_OVERRIDE", "INJ_JAILBREAK", "INJ_DELIMITER", "INJ_TOOL"))
+            s.rule_id.startswith(
+                ("INJ_OVERRIDE", "INJ_JAILBREAK", "INJ_DELIMITER", "INJ_HTML_COMMENT")
+            )
             for s in signals
         )
         if _DEFENSIVE_CONTEXT_RE.search(normalized) and not has_strong_override:

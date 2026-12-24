@@ -109,3 +109,12 @@ class TestRateLimiter:
         assert "stale-1" not in limiter._buckets
         assert "stale-2" not in limiter._buckets
         assert "fresh-client" in limiter._buckets
+
+    def test_lru_memory_bounded_under_active_flood(self) -> None:
+        limiter = SlidingWindowRateLimiter(max_requests_per_minute=5, max_tracked_clients=10)
+        for i in range(100):
+            assert limiter.allow(f"flood-ip-{i}") is True
+            assert len(limiter._buckets) <= 10
+        assert len(limiter._buckets) == 10
+        assert "flood-ip-99" in limiter._buckets
+        assert "flood-ip-0" not in limiter._buckets

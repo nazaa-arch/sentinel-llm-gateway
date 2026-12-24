@@ -22,6 +22,7 @@ class SentinelOptions(BaseModel):
     redact_pii: bool | None = None
     restore_pii: bool | None = None
     use_cache: bool | None = None
+    cache_scope: Literal["private", "shared"] | None = None
     policy_mode: PolicyMode | None = None
     provider: ProviderName | None = None
     cache_threshold: float | None = Field(default=None, ge=0.5, le=1.0)

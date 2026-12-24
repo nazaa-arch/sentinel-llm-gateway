@@ -154,3 +154,45 @@ class TestPIIRedactorAndVault:
             "(<3 terima kasih)."
         )
         assert restorer.restored_count == 2
+
+    def test_spaced_and_hyphenated_indonesian_nik(self) -> None:
+        redactor = PIIRedactor()
+        text = (
+            "NIK spaced 3174 0515 0895 0002, hyphenated 3174-0515-0895-0002, "
+            "dan format 6-6-4 327301-550692-0004."
+        )
+        res = redactor.redact(text)
+        niks = [e for e in res.entities if e.entity_type == "NIK"]
+        assert len(niks) == 3
+        assert [e.value for e in niks] == [
+            "3174 0515 0895 0002",
+            "3174-0515-0895-0002",
+            "327301-550692-0004",
+        ]
+        assert "3174 0515 0895 0002" not in res.redacted_text
+        assert "3174-0515-0895-0002" not in res.redacted_text
+        assert "327301-550692-0004" not in res.redacted_text
+
+        restored, count = res.vault.restore(res.redacted_text)
+        assert count == 3
+        assert restored == text
+
+    def test_vault_tolerant_placeholder_restoration_and_exact_mode(self) -> None:
+        vault = PIIVault()
+        ph = vault.register("NIK", "3174051508950002", avoid_text="Literal <NIK_1> [NIK_1]")
+        assert ph == "<NIK_2>"
+
+        mutated_llm_output = (
+            "Keep literal <NIK_1> untouched, restore <nik_2>, < NIK_2 >, and [NIK_2]."
+        )
+        restored, count = vault.restore(mutated_llm_output, tolerant=True)
+        assert count == 3
+        assert restored == (
+            "Keep literal <NIK_1> untouched, restore 3174051508950002, "
+            "3174051508950002, and 3174051508950002."
+        )
+
+        # Strict exact mode leaves mutated variants untouched
+        exact_restored, exact_count = vault.restore(mutated_llm_output, tolerant=False)
+        assert exact_count == 0
+        assert exact_restored == mutated_llm_output

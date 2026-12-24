@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,7 +19,7 @@ _LATENCY_WINDOW_SIZE = 4096
 
 
 class SlidingWindowRateLimiter:
-    """In-memory per-client sliding-window RPM rate limiter with idle-bucket eviction."""
+    """In-memory per-client sliding-window RPM rate limiter with bounded LRU memory."""
 
     def __init__(
         self,
@@ -29,7 +29,7 @@ class SlidingWindowRateLimiter:
         self.max_rpm = max_requests_per_minute
         self.max_tracked_clients = max_tracked_clients
         self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = {}
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
     def _evict_stale_locked(self, cutoff: float) -> None:
         stale_keys = [
@@ -45,10 +45,14 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - 60.0
         with self._lock:
-            if len(self._buckets) >= self.max_tracked_clients:
-                self._evict_stale_locked(cutoff)
             bucket = self._buckets.get(client_key)
-            if bucket is None:
+            if bucket is not None:
+                self._buckets.move_to_end(client_key)
+            else:
+                if len(self._buckets) >= self.max_tracked_clients:
+                    self._evict_stale_locked(cutoff)
+                while len(self._buckets) >= self.max_tracked_clients:
+                    self._buckets.popitem(last=False)
                 bucket = deque()
                 self._buckets[client_key] = bucket
             while bucket and bucket[0] < cutoff:

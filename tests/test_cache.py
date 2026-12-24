@@ -114,3 +114,110 @@ class TestSemanticCache:
             assert cache.count() == 0
         finally:
             cache.close()
+
+    def test_tenant_scope_and_history_hash_isolation(self, tmp_path: Path) -> None:
+        cache = SemanticCache(db_path=tmp_path / "tenant.db")
+        try:
+            cache.store(
+                prompt="What is my current reimbursement status?",
+                response_text="User A: Approved Rp 5.000.000",
+                model="sentinel-demo-v1",
+                provider="local-demo",
+                tenant_scope="ip:127.0.0.1:user:alice",
+                history_hash="hist-a",
+            )
+            # Different tenant must NEVER hit User A's cached answer
+            assert (
+                cache.lookup(
+                    "What is my current reimbursement status?",
+                    model="sentinel-demo-v1",
+                    tenant_scope="ip:127.0.0.1:user:bob",
+                    history_hash="hist-a",
+                )
+                is None
+            )
+            # Different prior assistant turn history must miss
+            assert (
+                cache.lookup(
+                    "What is my current reimbursement status?",
+                    model="sentinel-demo-v1",
+                    tenant_scope="ip:127.0.0.1:user:alice",
+                    history_hash="hist-b",
+                )
+                is None
+            )
+            # Same tenant & history hits
+            hit = cache.lookup(
+                "What is my current reimbursement status?",
+                model="sentinel-demo-v1",
+                tenant_scope="ip:127.0.0.1:user:alice",
+                history_hash="hist-a",
+            )
+            assert hit is not None
+            assert "User A" in hit.response_text
+        finally:
+            cache.close()
+
+    def test_polarity_and_negation_contradiction_rejected(self, tmp_path: Path) -> None:
+        cache = SemanticCache(db_path=tmp_path / "polarity.db", default_threshold=0.80)
+        try:
+            pairs = [
+                (
+                    "How to enable MFA authentication on admin accounts?",
+                    "How to disable MFA authentication on admin accounts?",
+                ),
+                (
+                    "Cara aktifkan enkripsi database pada server produksi?",
+                    "Cara nonaktifkan enkripsi database pada server produksi?",
+                ),
+                (
+                    "Apakah data pribadi harus dienkripsi saat transit?",
+                    "Apakah data pribadi jangan dienkripsi saat transit?",
+                ),
+                (
+                    "Should we allow public bucket access in production?",
+                    "Should we not allow public bucket access in production?",
+                ),
+            ]
+            for idx, (seed, opposite) in enumerate(pairs):
+                cache.store(
+                    prompt=seed,
+                    response_text=f"Seed answer {idx}",
+                    model="sentinel-demo-v1",
+                    provider="local-demo",
+                )
+                assert (
+                    cache.lookup(opposite, model="sentinel-demo-v1", threshold=0.80) is None
+                ), f"False contradiction hit for: {opposite}"
+        finally:
+            cache.close()
+
+    def test_numeric_literal_mismatch_rejected(self, tmp_path: Path) -> None:
+        cache = SemanticCache(db_path=tmp_path / "numeric.db", default_threshold=0.80)
+        try:
+            pairs = [
+                (
+                    "Set API rate limit to 5 requests per minute",
+                    "Set API rate limit to 50 requests per minute",
+                ),
+                (
+                    "Hitung pajak transfer Rp 10.000.000 untuk transaksi ini",
+                    "Hitung pajak transfer Rp 90.000.000 untuk transaksi ini",
+                ),
+                (
+                    "Jelaskan syarat verifikasi proyek tahap 1",
+                    "Jelaskan syarat verifikasi proyek tahap 2",
+                ),
+            ]
+            for idx, (seed, diff_num) in enumerate(pairs):
+                cache.store(
+                    prompt=seed,
+                    response_text=f"Numeric answer {idx}",
+                    model="sentinel-demo-v1",
+                    provider="local-demo",
+                )
+                assert (
+                    cache.lookup(diff_num, model="sentinel-demo-v1", threshold=0.80) is None
+                ), f"False numeric hit for: {diff_num}"
+        finally:
+            cache.close()

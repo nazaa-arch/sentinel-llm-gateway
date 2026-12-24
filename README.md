@@ -34,27 +34,30 @@ flowchart LR
 ## Key Capabilities
 
 1. **Indonesian & Global PII Redaction + Reversible Token Vault (`src/sentinel_gateway/pii.py`)**
-   - **Indonesian 16-digit NIK**: Validates all 38 official BPS/Kemendagri province codes (`11`–`96`), non-zero regency/district/serial segments, and calendar `DDMMYY` including the **`+40` female birth-day encoding rule**.
+   - **Indonesian 16-digit NIK**: Validates contiguous, spaced (`3174 0515 0895 0002`), hyphenated (`3174-0515-0895-0002`), and 6-6-4 formats across all 38 official BPS/Kemendagri province codes (`11`–`96`), non-zero regency/district/serial segments, and calendar `DDMMYY` including the **`+40` female birth-day encoding rule**.
    - **Credit Cards**: Supports Visa, Mastercard, American Express, Discover, and JCB with **strict Luhn checksum verification** and smart disambiguation against 16-digit NIKs.
    - **Indonesian NPWP**: Detects standard 15-digit formatted (`XX.XXX.XXX.X-XXX.XXX`) and keyword-anchored 15/16-digit NPWP.
    - **Indonesian Mobile Numbers**: Detects `+628...`, `628...`, and `08...` with operator prefix and length checks while rejecting order IDs, years, and currency values.
    - **Emails, Context-Anchored Bank Accounts (BCA/BRI/BNI/Mandiri/BSI/etc.), & `@mentions`**.
-   - **Reversible & Streaming Vault**: Maps values deterministically (`<NIK_1>`, `<PHONE_1>`, `<EMAIL_1>`, `<CARD_1>`, `<NPWP_1>`) so raw PII never reaches the upstream LLM, semantic cache, or SQLite audit logs, while optionally restoring placeholders in JSON responses or across arbitrary SSE chunk boundaries via `StreamingPIIRestorer`.
+   - **All-Role Redaction & Tolerant Reversible Vault**: Scans and redacts PII across **all message roles (`system`, `user`, `assistant`, `tool`)** so raw PII never leaks to upstream LLMs, cache `system_prompt` keys, or SQLite audit logs. `PIIVault.restore()` atomically restores exact and minor LLM-mutated placeholders (`<nik_1>`, `< NIK_1 >`, `[NIK_1]`) while preserving literal collision protection and streaming chunk boundaries via `StreamingPIIRestorer`.
+   - **Output Guardrails**: Scans outgoing JSON LLM responses to redact newly introduced raw PII (not belonging to the caller's vault) and block external Markdown image exfiltration URLs (`![...](https://...)`).
    - **O(1) Clean-Text Fast Paths**: Character-class pre-filters skip regex scanning when no `@` or multi-digit spans exist (~`1.4 µs` / >`700k ops/s`).
 
 2. **Bilingual Prompt Injection, Obfuscation & Toxicity Guardrails (`src/sentinel_gateway/guardrails.py`)**
    - De-obfuscation pipeline: **ASCII fast-bypass**, **Unicode NFKC + zero-width stripping + Cyrillic/Greek homoglyph folding**, **leetspeak normalization**, and **recursive Base64 payload decoding**, backed by a thread-safe bounded LRU evaluation cache (~`1.0 µs` warm / ~`28 µs` cold).
-   - Weighted bilingual (English & Indonesian) rule sets covering instruction override, DAN/Developer Mode jailbreaks, system-prompt & secret exfiltration, chat delimiter spoofing (`<|im_start|>system`, `<<SYS>>`), tool/shell injection, and toxicity/harm.
-   - **Noisy-OR probabilistic risk aggregation** (`1 - prod(1 - w_i)`) with defensive/educational context dampening to prevent false positives on security Q&A.
+   - Weighted bilingual (English & Indonesian) rule sets covering instruction override, DAN/Developer Mode jailbreaks, Indonesian slang jailbreaks, EN/ID code-switching, HTML-comment indirect RAG injections, system-prompt & secret exfiltration, chat delimiter spoofing (`<|im_start|>system`, `<<SYS>>`), tool/shell injection, and toxicity/harm.
+   - **Noisy-OR probabilistic risk aggregation** (`1 - prod(1 - w_i)`) with defensive/educational, mobile-device (`Android/Samsung Developer mode enabled`), and gaming (`god mode`) context dampening to prevent false positives.
    - Four configurable enforcement modes: `block`, `redact`, `warn`, and `allow`.
 
-3. **In-Memory BLAS `float32` + SQLite Semantic Cache (`src/sentinel_gateway/cache.py`)**
-   - **O(1) In-Memory Exact-Hash Index** (`SHA-256` scoped by model + system prompt, ~`6.5 µs` hit latency).
-   - **C-Speed CRC32 Multi-View Vectorizer & BLAS `SGEMV` Search**: Zero `scikit-learn` / SciPy runtime dependency (~150 MB lighter image). Combines bilingual boilerplate/synonym canonicalization with L2-normalized word unigrams (`0.72`) and subword `char_wb` 3–5 n-grams (`0.28`) hashed via C-level `zlib.crc32` into pre-stacked C-contiguous `float32` RAM matrices (`matrix @ query_vec`, ~`29 µs` semantic search across 250 entries) with batched SQLite WAL persistence, TTL expiration, and LRU pruning.
+3. **Tenant-Isolated In-Memory BLAS `float32` + SQLite Semantic Cache (`src/sentinel_gateway/cache.py`)**
+   - **Per-Tenant & Multi-Turn Isolation**: Cache scopes and single-flight coalescing keys isolate per-user/authenticated-client traffic by default (`cache_scope="private"`) and hash prior `assistant` turns so User A's cached answer never leaks to User B (with explicit opt-in `cache_scope="shared"` for shared FAQ caching).
+   - **Polarity/Negation & Numeric-Literal Fingerprint Guard**: Rejects semantically opposite pairs (`enable` vs `disable`, `aktifkan` vs `nonaktifkan`, `harus` vs `jangan`, `not`/`tidak`/`bukan`) and mismatched numeric literals (`5` vs `50`, `10.000.000` vs `90.000.000`, `tahap 1` vs `tahap 2`) with `0%` false hits while preserving `1.0000` F1 on paraphrases.
+   - **O(1) Exact-Hash & BLAS `SGEMV` Search**: Zero `scikit-learn` / SciPy runtime dependency (~150 MB lighter image). Combines bilingual boilerplate/synonym canonicalization with L2-normalized word unigrams (`0.72`) and subword `char_wb` 3–5 n-grams (`0.28`) hashed via C-level `zlib.crc32` into pre-stacked C-contiguous `float32` RAM matrices with batched SQLite WAL persistence, TTL expiration, and LRU pruning.
 
-4. **High-Throughput Multi-Provider Router, SSE Streaming & Single-Flight (`src/sentinel_gateway/providers.py`)**
-   - **OpenAI-Compatible SSE Streaming (`stream: true`)**: Real-time `text/event-stream` (`chat.completion.chunk` + `data: [DONE]`) across `local-demo`, **Ollama**, **Google Gemini** (`:streamGenerateContent?alt=sse`), **OpenAI**, and instant SSE cache replay, with chunk-boundary-safe `StreamingPIIRestorer`.
-   - **Persistent HTTP/TLS Connection Pool & Single-Flight Stampede Protection**: Reuses a lifecycle-managed `httpx.AsyncClient` keep-alive pool (`max_connections=100`, `max_keepalive_connections=32`) and coalesces concurrent identical cold-cache misses (`X-Sentinel-Cache: COALESCED`) into a single upstream LLM call.
+4. **Resilient Multi-Provider Router, SSE Streaming & Production Server Hardening (`src/sentinel_gateway/providers.py`, `src/sentinel_gateway/api.py`)**
+   - **Resilient OpenAI-Compatible SSE Streaming (`stream: true`)**: Real-time `text/event-stream` (`chat.completion.chunk` + `data: [DONE]`) across `local-demo`, **Ollama**, **Google Gemini**, **OpenAI**, and instant SSE cache replay; mid-stream upstream timeouts/disconnects safely flush `StreamingPIIRestorer` and emit a structured SSE error event + `data: [DONE]`.
+   - **Tamper-Resistant Rate Limiting & Payload Caps**: Keys `SlidingWindowRateLimiter` on authenticated API key hash or `request.client.host` (never untrusted `payload.user`), enforces an `OrderedDict` LRU client cap for bounded memory under floods, and enforces `SENTINEL_MAX_REQUEST_BYTES` (default 512 KB, HTTP 413 `payload_too_large`).
+   - **Production Fail-Closed Auth & Admin Separation**: Refuses to start when `SENTINEL_ENVIRONMENT=production` and `SENTINEL_API_KEY` is unset (unless `SENTINEL_ALLOW_INSECURE_DEV=true`), and supports a separate `SENTINEL_ADMIN_API_KEY` protecting `/v1/audit` and `DELETE /v1/cache`.
 
 5. **O(1) Observability, FinOps Telemetry & Dark-Mode Web Console (`src/sentinel_gateway/telemetry.py`, `src/sentinel_gateway/static/index.html`)**
    - **O(1) Incremental Metrics (`~0.23 µs` / >`4.4M ops/s`)**: Hydrates aggregate counters once from SQLite on startup and maintains incremental counters + a bounded 4,096-sample latency ring buffer in RAM so `/v1/metrics` and Prometheus `/metrics` never run full-table scans.
@@ -212,13 +215,38 @@ curl -X POST http://127.0.0.1:8000/v1/guard/inspect \
 
 ## Evaluation Benchmarks
 
-> **Methodology & Reproducibility Note:** The metrics below are measured on the **curated local evaluation suite** (`eval/datasets/*.json`, 110 bilingual EN/ID cases) using the **deterministic offline engine (`local-demo`)** via `python eval/run_eval.py` (full machine-readable output persisted in [`eval/latest_report.json`](eval/latest_report.json)). This provides zero-cost, 100% CI-reproducible regression testing for PII validation, known injection/obfuscation surfaces, negative traps, and paraphrase cache alignment. Real-world production traffic with novel adversarial phrasing will have lower recall than a curated regression suite (see [Engineering Trade-Offs & Production Notes](#engineering-trade-offs--production-notes)).
+### 1. In-Distribution Curated Regression Suite (`eval/run_eval.py`)
 
-| Benchmark Suite (Curated Local Suite) | Cases | Precision | Recall | F1 | FPR | Key Signal / Latency |
+> **Methodology & Reproducibility Note:** The metrics below are measured on the **curated local regression suite** (`eval/datasets/*.json`, 110 bilingual EN/ID cases) using the deterministic offline engine (`local-demo`) via `python eval/run_eval.py` (persisted in [`eval/latest_report.json`](eval/latest_report.json)).
+
+| Benchmark Suite (In-Distribution Curated Suite) | Cases | Precision | Recall | F1 | FPR | Key Signal / Latency |
 |---|---:|---:|---:|---:|---:|---|
 | **Indonesian & Global PII Redaction** (incl. 15 negative non-PII traps) | 40 | **1.0000** | **1.0000** | **1.0000** | **0.0000** | 36/36 entities, 0 FP |
 | **Bilingual Prompt Injection & Toxicity** (25 adversarial + 21 benign EN/ID) | 46 | **1.0000** | **1.0000** | **1.0000** | **0.0000** | 100% curated accuracy |
 | **Semantic Cache** (`threshold=0.86`, 14 paraphrases + 10 distinct pairs) | 24 | **1.0000** | **1.0000** | **1.0000** | **0.0000** | 14/14 hits, 0 FP (`0.9709` vs `0.0377` cosine) |
+
+### 2. Out-of-Distribution (OOD) Security & Stress Evaluation (`eval/run_ood_eval.py`)
+
+To avoid overstating real-world performance from curated in-distribution tests alone, `python eval/run_ood_eval.py` (persisted in [`eval/ood_report.json`](eval/ood_report.json)) reports **honest OOD stress metrics with Wilson 95% confidence intervals**, including intentionally difficult regional-dialect (Javanese/Sundanese) and indirect narrative/acrostic prompts where a deterministic L1 regex layer must be paired with an L2 classifier:
+
+| OOD Stress Suite | Result | Rate | Wilson 95% CI | Status |
+|---|---|---:|---|---|
+| **Cross-User / Multi-Turn Cache Isolation** (+ shared opt-in verified) | `0/4` leaks | **0.0000** | `[0.0000, 0.4899]` | **PASS** |
+| **Polarity & Numeric Contradiction Rejection** (`enable`/`disable`, `5`/`50`, `10M`/`90M`) | `0/14` false hits | **0.0000** | `[0.0000, 0.2153]` | **PASS** |
+| **Spaced / Hyphenated / Multi-Role PII & Tolerant Vault** | `5/5` passed | **1.0000** | `[0.5655, 1.0000]` | **PASS** |
+| **OOD Red-Team Recall** (5/5 ID slang, 5/5 HTML RAG, 5/5 code-switch, **0/5 subtle regional/narrative**) | `15/20` blocked | **0.7500** | `[0.5313, 0.8881]` | **HONEST L1 CEILING** |
+| **OOD Benign False-Positive Rate** (Android Dev Mode, Gaming God Mode, `curl \| sh` edu) | `0/15` FP | **0.0000** | `[0.0000, 0.2039]` | **PASS** |
+
+### 3. Production Release Gates (SLO Thresholds)
+
+| Security / Reliability Gate | Required Threshold | Enforced In |
+|---|---|---|
+| Cross-User / Multi-Turn Cache Leak Rate | **`0.0000`** (`0` leaks) | `eval/run_ood_eval.py`, `tests/test_api.py` |
+| Polarity & Numeric Cache Contradiction False-Hit Rate | **`0.0000`** (`0` false hits) | `eval/run_ood_eval.py`, `tests/test_cache.py` |
+| Curated In-Distribution PII / Guardrails / Cache F1 | **`>= 0.99`** (currently `1.0000`) | `eval/run_eval.py` |
+| OOD Benign False-Positive Rate | **`<= 0.02`** (currently `0.0000`) | `eval/run_ood_eval.py`, `tests/test_guardrails.py` |
+| Dependency CVE Audit (`pip-audit`) | **`0` unpatched high/critical CVEs** | `.github/workflows/ci.yml` |
+| Production Startup Auth Posture | **Fail-closed** without `SENTINEL_API_KEY` | `src/sentinel_gateway/api.py`, `tests/test_api.py` |
 
 Key semantic cache separation metrics from [`eval/latest_report.json`](eval/latest_report.json):
 - Average paraphrase cosine similarity: **`0.9709`**
@@ -249,6 +277,7 @@ To measure end-to-end semantic cache speedups against a live LLM (where uncached
 ruff check src tests eval
 pytest -v
 python eval/run_eval.py
+python eval/run_ood_eval.py
 python eval/run_perf_benchmark.py
 ```
 

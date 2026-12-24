@@ -39,10 +39,16 @@ jobs:
       - name: Run unit and API integration tests
         run: pytest -v
 
-      - name: Run guardrail, PII, and semantic cache benchmarks
+      - name: Run guardrail, PII, semantic cache, and OOD stress benchmarks
         run: |
           python eval/run_eval.py
+          python eval/run_ood_eval.py
           python eval/run_perf_benchmark.py
+
+      - name: Audit Python dependencies for known CVEs
+        run: |
+          pip install --quiet pip-audit
+          pip-audit --skip-editable --progress-spinner off
 
       - name: Validate Docker Compose syntax
         run: docker compose config -q

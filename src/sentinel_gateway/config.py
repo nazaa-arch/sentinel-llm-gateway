@@ -71,7 +71,10 @@ class Settings(BaseModel):
     # Persistence, auth, CORS & rate limiting
     db_path: str = "data/sentinel_gateway.db"
     rate_limit_rpm: int = Field(default=120, ge=1)
+    max_request_bytes: int = Field(default=524_288, ge=1024)
     api_key: str | None = None
+    admin_api_key: str | None = None
+    allow_insecure_dev: bool = False
     cors_origins: str = ""
 
     @classmethod

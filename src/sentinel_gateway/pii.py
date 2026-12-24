@@ -74,7 +74,13 @@ _NPWP_CONTEXT_16_RE = re.compile(
     r"(?i)\bnpwp(?:\s*(?:no|nomor|:|#|-))*\s*(\d{15,16})\b"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<![\dA-Za-z\-])(?:\d[ -]?){13,19}(?![\dA-Za-z])")
-_NIK_CANDIDATE_RE = re.compile(r"(?<![\dA-Za-z\-/])(\d{16})(?![\dA-Za-z])")
+_NIK_CANDIDATE_RE = re.compile(
+    r"(?<![\dA-Za-z\-/])("
+    r"\d{16}"
+    r"|\d{4}(?:[ \-]\d{4}){3}"
+    r"|\d{6}[ \-]\d{6}[ \-]\d{4}"
+    r")(?![\dA-Za-z])"
+)
 _ID_PHONE_RE = re.compile(
     r"(?<![\dA-Za-z])(?:\+62|62|0)[\s\-]?8[1-9]\d(?:[\s\-]?\d){6,10}(?!\d)"
 )
@@ -213,9 +219,26 @@ class PIIVault:
     """Ephemeral per-request bidirectional map between placeholders and original PII."""
 
     _placeholder_to_value: dict[str, str] = field(default_factory=dict)
+    _token_key_to_value: dict[str, str] = field(default_factory=dict)
     _value_to_placeholder: dict[tuple[str, str], str] = field(default_factory=dict)
     _type_counters: dict[str, int] = field(default_factory=dict)
     _compiled_restore_re: re.Pattern[str] | None = field(default=None, init=False, repr=False)
+    _compiled_tolerant_restore_re: re.Pattern[str] | None = field(
+        default=None, init=False, repr=False
+    )
+
+    @staticmethod
+    def _has_collision(avoid_text: str, token_key: str) -> bool:
+        if not avoid_text:
+            return False
+        if f"<{token_key}>" in avoid_text:
+            return True
+        return bool(
+            re.search(
+                rf"(?i)(?:<\s*{re.escape(token_key)}\s*>|\[\s*{re.escape(token_key)}\s*\])",
+                avoid_text,
+            )
+        )
 
     def register(self, entity_type: str, raw_value: str, avoid_text: str = "") -> str:
         """Assign or reuse a deterministic placeholder such as ``<NIK_1>``."""
@@ -223,35 +246,69 @@ class PIIVault:
         if key in self._value_to_placeholder:
             return self._value_to_placeholder[key]
         count = self._type_counters.get(entity_type, 0) + 1
-        placeholder = f"<{entity_type}_{count}>"
-        while placeholder in self._placeholder_to_value or (
-            avoid_text and placeholder in avoid_text
+        token_key = f"{entity_type}_{count}"
+        placeholder = f"<{token_key}>"
+        while placeholder in self._placeholder_to_value or self._has_collision(
+            avoid_text, token_key
         ):
             count += 1
-            placeholder = f"<{entity_type}_{count}>"
+            token_key = f"{entity_type}_{count}"
+            placeholder = f"<{token_key}>"
         self._type_counters[entity_type] = count
         self._value_to_placeholder[key] = placeholder
         self._placeholder_to_value[placeholder] = raw_value
+        self._token_key_to_value[token_key.upper()] = raw_value
         self._compiled_restore_re = None
+        self._compiled_tolerant_restore_re = None
         return placeholder
 
-    def restore(self, text: str) -> tuple[str, int]:
-        """Atomically replace placeholders in ``text`` with original values from the vault."""
-        if not self._placeholder_to_value or not text or "<" not in text:
+    def restore(self, text: str, *, tolerant: bool = True) -> tuple[str, int]:
+        """Atomically replace placeholders in ``text`` with original values from the vault.
+
+        When ``tolerant=True``, also accepts minor LLM placeholder mutations such as
+        ``<nik_1>``, ``< NIK_1 >``, or ``[NIK_1]`` while preserving atomic single-pass
+        restoration and literal collision safety.
+        """
+        if not self._placeholder_to_value or not text:
             return text, 0
-        if self._compiled_restore_re is None:
-            self._compiled_restore_re = re.compile(
-                "|".join(re.escape(ph) for ph in self._placeholder_to_value)
+        if not tolerant:
+            if "<" not in text:
+                return text, 0
+            if self._compiled_restore_re is None:
+                self._compiled_restore_re = re.compile(
+                    "|".join(re.escape(ph) for ph in self._placeholder_to_value)
+                )
+            replacements = 0
+
+            def _replace_exact(match: re.Match[str]) -> str:
+                nonlocal replacements
+                replacements += 1
+                return self._placeholder_to_value[match.group(0)]
+
+            restored = self._compiled_restore_re.sub(_replace_exact, text)
+            return restored, replacements
+
+        if "<" not in text and "[" not in text:
+            return text, 0
+        if self._compiled_tolerant_restore_re is None:
+            keys_alt = "|".join(re.escape(k) for k in self._token_key_to_value)
+            self._compiled_tolerant_restore_re = re.compile(
+                rf"(?i)(?:<\s*(?P<angle>{keys_alt})\s*>|\[\s*(?P<bracket>{keys_alt})\s*\])"
             )
         replacements = 0
 
-        def _replace(match: re.Match[str]) -> str:
+        def _replace_tolerant(match: re.Match[str]) -> str:
             nonlocal replacements
             replacements += 1
-            return self._placeholder_to_value[match.group(0)]
+            token_key = (match.group("angle") or match.group("bracket") or "").upper()
+            return self._token_key_to_value[token_key]
 
-        restored = self._compiled_restore_re.sub(_replace, text)
+        restored = self._compiled_tolerant_restore_re.sub(_replace_tolerant, text)
         return restored, replacements
+
+    def raw_values(self) -> frozenset[str]:
+        """Return the set of raw PII values currently stored in this request-scoped vault."""
+        return frozenset(self._placeholder_to_value.values())
 
     def __len__(self) -> int:
         return len(self._placeholder_to_value)
@@ -403,8 +460,8 @@ class PIIRedactor:
                 has_nik_context = bool(_NIK_CONTEXT_RE.search(prefix_window))
                 nik_valid, _ = validate_indonesian_nik(digits) if len(digits) == 16 else (False, {})
 
-                # Disambiguate rare 16-digit unformatted NIK vs Mastercard/JCB overlap
-                if nik_valid and has_nik_context and not is_formatted and not has_card_context:
+                # Disambiguate rare 16-digit NIK vs Mastercard/JCB overlap
+                if nik_valid and has_nik_context and not has_card_context:
                     continue
 
                 candidates.append(
@@ -419,9 +476,10 @@ class PIIRedactor:
                     )
                 )
 
-            # 4. Indonesian 16-digit NIK (province + regency/district + DDMMYY +40 female rule)
+            # 4. Indonesian 16-digit NIK (contiguous, spaced, or hyphenated)
             for match in _NIK_CANDIDATE_RE.finditer(text):
-                digits = match.group(1)
+                raw_nik = match.group(1)
+                digits = re.sub(r"\D", "", raw_nik)
                 start, end = match.start(1), match.end(1)
                 prefix_window = text[max(0, start - 24) : start]
                 if _NON_PII_PREFIX_RE.search(prefix_window):
@@ -436,7 +494,7 @@ class PIIRedactor:
                         entity_type="NIK",
                         start=start,
                         end=end,
-                        value=digits,
+                        value=raw_nik,
                         priority=91 if has_nik_context else 89,
                         confidence=0.98 if has_nik_context else 0.93,
                         metadata=meta,

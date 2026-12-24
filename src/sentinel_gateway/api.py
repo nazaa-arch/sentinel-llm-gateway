@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -59,7 +60,66 @@ from sentinel_gateway.schemas import (
 from sentinel_gateway.telemetry import SlidingWindowRateLimiter, TelemetryStore
 
 _STATIC_DIR = Path(__file__).parent / "static"
+_MD_IMAGE_EXFIL_RE = re.compile(r"!\[[^\]]*\]\(https?://[^\s)]+\)")
 logger = logging.getLogger(__name__)
+
+
+def _extract_request_api_key(request: Request) -> str:
+    """Extract Bearer token or X-API-Key header value from an incoming request."""
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return request.headers.get("x-api-key", "").strip()
+
+
+def _resolve_client_identity(request: Request) -> str:
+    """Derive a tamper-resistant client identity for rate limiting and private cache scoping."""
+    token = _extract_request_api_key(request)
+    if token:
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        return f"key:{digest}"
+    host = request.client.host if request.client else "anonymous"
+    return f"ip:{host}"
+
+
+def _apply_output_guardrails(
+    text: str,
+    *,
+    redactor: PIIRedactor,
+    redact_pii: bool,
+    vault: PIIVault,
+    warnings: list[str],
+) -> str:
+    """Block Markdown image exfiltration URLs and redact newly leaked PII in model output."""
+    if not text:
+        return text
+
+    if "![" in text and "http" in text:
+        cleaned_md, md_hits = _MD_IMAGE_EXFIL_RE.subn("[BLOCKED_MARKDOWN_IMAGE]", text)
+        if md_hits > 0:
+            text = cleaned_md
+            warnings.append(
+                f"Blocked {md_hits} external Markdown image URL(s) in upstream model output."
+            )
+
+    if redact_pii:
+        out_pii = redactor.redact(text)
+        caller_raw = vault.raw_values()
+        leaked = [e for e in out_pii.entities if e.value not in caller_raw]
+        if leaked:
+            parts: list[str] = []
+            cursor = 0
+            for ent in leaked:
+                parts.append(text[cursor : ent.start])
+                parts.append(f"[REDACTED_OUTPUT_{ent.entity_type}]")
+                cursor = ent.end
+            parts.append(text[cursor:])
+            text = "".join(parts)
+            warnings.append(
+                f"Redacted {len(leaked)} newly introduced PII entit(ies) in upstream model output."
+            )
+
+    return text
 
 
 def _serialize_pii_entities(entities: list) -> list[PIIEntityOut]:
@@ -130,6 +190,16 @@ def create_app(
     """Create and wire a configured Sentinel LLM Gateway FastAPI instance."""
     cfg = settings if settings is not None else get_settings()
 
+    if (
+        cfg.environment.strip().lower() == "production"
+        and not cfg.api_key
+        and not cfg.allow_insecure_dev
+    ):
+        raise RuntimeError(
+            "Refusing to start in production mode without SENTINEL_API_KEY configured. "
+            "Set SENTINEL_API_KEY or explicitly opt in with SENTINEL_ALLOW_INSECURE_DEV=true."
+        )
+
     redactor = PIIRedactor()
     guardrails = GuardrailsEngine(
         injection_block_threshold=cfg.injection_block_threshold,
@@ -178,8 +248,57 @@ def create_app(
                 allow_headers=["Authorization", "Content-Type", "X-API-Key"],
             )
 
-    if cfg.api_key:
+    @app.middleware("http")
+    async def _max_request_size_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        max_bytes = cfg.max_request_bytes
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > max_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "error": {
+                                "message": (
+                                    f"Request payload exceeds maximum allowed size "
+                                    f"({max_bytes} bytes)."
+                                ),
+                                "type": "invalid_request_error",
+                                "code": "payload_too_large",
+                            }
+                        },
+                    )
+            except ValueError:
+                pass
+        if request.method in ("POST", "PUT", "PATCH"):
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > max_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "error": {
+                                "message": (
+                                    f"Request payload exceeds maximum allowed size "
+                                    f"({max_bytes} bytes)."
+                                ),
+                                "type": "invalid_request_error",
+                                "code": "payload_too_large",
+                            }
+                        },
+                    )
+                chunks.append(chunk)
+            request._body = b"".join(chunks)
+        return await call_next(request)
+
+    if cfg.api_key or cfg.admin_api_key:
         expected_key = cfg.api_key
+        effective_admin_key = cfg.admin_api_key or cfg.api_key
 
         @app.middleware("http")
         async def _api_key_auth_middleware(
@@ -192,13 +311,39 @@ def create_app(
             ):
                 return await call_next(request)
 
-            auth_header = request.headers.get("authorization", "")
-            if auth_header.lower().startswith("bearer "):
-                token = auth_header[7:].strip()
-            else:
-                token = request.headers.get("x-api-key", "").strip()
+            token = _extract_request_api_key(request)
+            is_admin_route = path == "/v1/audit" or (
+                path == "/v1/cache" and request.method == "DELETE"
+            )
 
-            if not token or not hmac.compare_digest(token, expected_key):
+            if is_admin_route and effective_admin_key:
+                if not token:
+                    return JSONResponse(
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                        content={
+                            "error": {
+                                "message": "Invalid or missing Sentinel gateway API key.",
+                                "type": "authentication_error",
+                                "code": "invalid_api_key",
+                            }
+                        },
+                    )
+                if hmac.compare_digest(token, effective_admin_key):
+                    return await call_next(request)
+                if expected_key and hmac.compare_digest(token, expected_key):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "message": (
+                                    "Admin API key required for audit and cache management."
+                                ),
+                                "type": "authorization_error",
+                                "code": "admin_key_required",
+                            }
+                        },
+                    )
                 return JSONResponse(
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
@@ -210,6 +355,24 @@ def create_app(
                         }
                     },
                 )
+
+            if expected_key:
+                valid_regular = bool(token) and hmac.compare_digest(token, expected_key)
+                valid_admin = bool(token and effective_admin_key) and hmac.compare_digest(
+                    token, effective_admin_key
+                )
+                if not (valid_regular or valid_admin):
+                    return JSONResponse(
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                        content={
+                            "error": {
+                                "message": "Invalid or missing Sentinel gateway API key.",
+                                "type": "authentication_error",
+                                "code": "invalid_api_key",
+                            }
+                        },
+                    )
             return await call_next(request)
 
     @app.exception_handler(Exception)
@@ -398,8 +561,8 @@ def create_app(
     ) -> Response:
         started = time.perf_counter()
 
-        # 1. Per-client sliding-window rate limiting
-        client_id = payload.user or (request.client.host if request.client else "anonymous")
+        # 1. Per-client sliding-window rate limiting (never keyed on untrusted payload.user)
+        client_id = _resolve_client_identity(request)
         if not rate_limiter.allow(client_id):
             retry_after = rate_limiter.retry_after_seconds(client_id)
             return JSONResponse(
@@ -433,6 +596,7 @@ def create_app(
             if (opts and opts.use_cache is not None)
             else cfg.enable_semantic_cache
         )
+        cache_scope = opts.cache_scope if (opts and opts.cache_scope) else "private"
         cache_threshold = (
             opts.cache_threshold
             if (opts and opts.cache_threshold is not None)
@@ -443,47 +607,47 @@ def create_app(
             req_provider, payload.model
         )
 
-        # 2. Extract user and tool prompt text for guardrail & PII analysis
+        # 2. Extract user and tool prompt text for guardrail analysis
         inspected_msgs = [m for m in payload.messages if m.role in ("user", "tool")]
         combined_user_text = (
             "\n".join(m.content for m in inspected_msgs)
             if inspected_msgs
             else payload.messages[-1].content
         )
-        system_prompt = "\n".join(m.content for m in payload.messages if m.role == "system")
 
         guard_eval = guardrails.evaluate(combined_user_text, policy_mode=policy_mode)
 
-        # 3. Scan PII once per message so audit logs & cache never store raw sensitive values
+        # 3. Scan & redact PII across ALL message roles (system, user, assistant, tool)
         vault = PIIVault()
         all_pii_entities = []
         redacted_messages: list[ChatMessage] = []
         redacted_user_parts: list[str] = []
+        redacted_system_parts: list[str] = []
 
         for msg in payload.messages:
-            if msg.role in ("user", "tool"):
-                if guard_eval.action == "redact":
-                    if len(inspected_msgs) == 1:
-                        candidate_text = guard_eval.sanitized_text
-                    else:
-                        msg_eval = guardrails.evaluate(msg.content, policy_mode=policy_mode)
-                        candidate_text = msg_eval.sanitized_text
+            if msg.role in ("user", "tool") and guard_eval.action == "redact":
+                if len(inspected_msgs) == 1:
+                    candidate_text = guard_eval.sanitized_text
                 else:
-                    candidate_text = msg.content
-                pii_res = redactor.redact(candidate_text, vault=vault)
-                all_pii_entities.extend(pii_res.entities)
-                redacted_user_parts.append(pii_res.redacted_text)
-                outbound_content = pii_res.redacted_text if redact_pii else candidate_text
-                redacted_messages.append(ChatMessage(role=msg.role, content=outbound_content))
+                    msg_eval = guardrails.evaluate(msg.content, policy_mode=policy_mode)
+                    candidate_text = msg_eval.sanitized_text
             else:
-                redacted_messages.append(msg)
+                candidate_text = msg.content
 
+            pii_res = redactor.redact(candidate_text, vault=vault)
+            all_pii_entities.extend(pii_res.entities)
+            if msg.role in ("user", "tool"):
+                redacted_user_parts.append(pii_res.redacted_text)
+            elif msg.role == "system":
+                redacted_system_parts.append(pii_res.redacted_text)
+            outbound_content = pii_res.redacted_text if redact_pii else candidate_text
+            redacted_messages.append(ChatMessage(role=msg.role, content=outbound_content))
+
+        system_prompt = "\n".join(redacted_system_parts)
         if redacted_user_parts:
             redacted_prompt_preview = " | ".join(redacted_user_parts)
         else:
-            fallback_pii = redactor.redact(payload.messages[-1].content, vault=vault)
-            all_pii_entities.extend(fallback_pii.entities)
-            redacted_prompt_preview = fallback_pii.redacted_text
+            redacted_prompt_preview = redacted_messages[-1].content
         pii_types = [e.entity_type for e in all_pii_entities]
 
         # 4. Enforce block policy before touching cache or upstream provider
@@ -531,10 +695,26 @@ def create_app(
                 },
             )
 
-        # 5. Semantic cache lookup (keyed ONLY on redacted prompt; bypassed if raw PII was sent)
+        # 5. Tenant- & history-isolated semantic cache lookup (keyed ONLY on redacted prompt)
         cache_key_prompt = (
             "\n".join(redacted_user_parts) if redacted_user_parts else redacted_prompt_preview
         )
+        if cache_scope == "shared":
+            tenant_scope = "shared"
+        else:
+            tenant_scope = f"{client_id}:user:{payload.user}" if payload.user else client_id
+
+        prior_assistant_parts = [
+            normalize_for_exact_hash(m.content)
+            for m in redacted_messages[:-1]
+            if m.role == "assistant"
+        ]
+        history_hash = (
+            hashlib.sha256("||".join(prior_assistant_parts).encode("utf-8")).hexdigest()[:16]
+            if prior_assistant_parts
+            else ""
+        )
+
         can_use_cache = use_cache and (redact_pii or not all_pii_entities)
         warnings = list(guard_eval.warnings)
 
@@ -544,6 +724,8 @@ def create_app(
                 model=resolved_model,
                 system_prompt=system_prompt,
                 threshold=cache_threshold,
+                tenant_scope=tenant_scope,
+                history_hash=history_hash,
             )
             if can_use_cache
             else None
@@ -657,19 +839,57 @@ def create_app(
             async def _live_sse_stream() -> AsyncIterator[str]:
                 raw_chunks: list[str] = []
                 yield _format_sse_chunk(completion_id, created_ts, stream_model, role="assistant")
-                async for piece in chunk_iter:
-                    raw_chunks.append(piece)
-                    out_piece = restorer.push(piece) if should_restore else piece
-                    if out_piece:
-                        yield _format_sse_chunk(
-                            completion_id, created_ts, stream_model, content=out_piece
-                        )
-                if should_restore:
-                    tail = restorer.flush()
-                    if tail:
-                        yield _format_sse_chunk(
-                            completion_id, created_ts, stream_model, content=tail
-                        )
+                try:
+                    async for piece in chunk_iter:
+                        raw_chunks.append(piece)
+                        out_piece = restorer.push(piece) if should_restore else piece
+                        if out_piece:
+                            yield _format_sse_chunk(
+                                completion_id, created_ts, stream_model, content=out_piece
+                            )
+                    if should_restore:
+                        tail = restorer.flush()
+                        if tail:
+                            yield _format_sse_chunk(
+                                completion_id, created_ts, stream_model, content=tail
+                            )
+                except Exception as exc:
+                    logger.warning("Upstream SSE stream interrupted: %s", type(exc).__name__)
+                    if should_restore:
+                        tail = restorer.flush()
+                        if tail:
+                            yield _format_sse_chunk(
+                                completion_id, created_ts, stream_model, content=tail
+                            )
+                    safe_detail = _format_safe_provider_error(exc)
+                    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                    p_tok = estimate_messages_tokens(redacted_messages)
+                    c_tok = estimate_tokens("".join(raw_chunks))
+                    telemetry.record(
+                        provider=stream_prov,
+                        model=stream_model,
+                        latency_ms=elapsed_ms,
+                        prompt_tokens_est=p_tok,
+                        completion_tokens_est=c_tok,
+                        cache_hit=False,
+                        cache_similarity=None,
+                        pii_count=len(all_pii_entities),
+                        pii_types=pii_types,
+                        injection_score=guard_eval.injection_score,
+                        toxicity_score=guard_eval.toxicity_score,
+                        action_taken=action_taken,
+                        redacted_prompt_preview=redacted_prompt_preview,
+                    )
+                    error_event = {
+                        "error": {
+                            "message": f"Upstream stream interrupted ({safe_detail}).",
+                            "type": "upstream_stream_error",
+                            "code": "stream_interrupted",
+                        }
+                    }
+                    yield f"data: {json.dumps(error_event, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
 
                 full_redacted_reply = "".join(raw_chunks)
                 p_tok = estimate_messages_tokens(redacted_messages)
@@ -684,6 +904,8 @@ def create_app(
                         system_prompt=system_prompt,
                         prompt_tokens_est=p_tok,
                         completion_tokens_est=c_tok,
+                        tenant_scope=tenant_scope,
+                        history_hash=history_hash,
                     )
 
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -742,8 +964,9 @@ def create_app(
             coalesce_key: str | None = None
             if can_use_cache:
                 raw_key = (
-                    f"{resolved_provider}::{resolved_model}::{payload.temperature}::"
-                    f"{payload.max_tokens}::{normalize_for_exact_hash(system_prompt)}::"
+                    f"{resolved_provider}::{resolved_model}::{tenant_scope}::{history_hash}::"
+                    f"{payload.temperature}::{payload.max_tokens}::"
+                    f"{normalize_for_exact_hash(system_prompt)}::"
                     f"{normalize_for_exact_hash(cache_key_prompt)}"
                 )
                 coalesce_key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
@@ -772,7 +995,13 @@ def create_app(
                         }
                     },
                 )
-            assistant_text = provider_result.content
+            assistant_text = _apply_output_guardrails(
+                provider_result.content,
+                redactor=redactor,
+                redact_pii=redact_pii,
+                vault=vault,
+                warnings=warnings,
+            )
             actual_provider = provider_result.provider
             actual_model = provider_result.model
             prompt_tokens = provider_result.prompt_tokens
@@ -790,7 +1019,18 @@ def create_app(
                     system_prompt=system_prompt,
                     prompt_tokens_est=prompt_tokens,
                     completion_tokens_est=completion_tokens,
+                    tenant_scope=tenant_scope,
+                    history_hash=history_hash,
                 )
+
+        if cache_hit:
+            assistant_text = _apply_output_guardrails(
+                assistant_text,
+                redactor=redactor,
+                redact_pii=redact_pii,
+                vault=vault,
+                warnings=warnings,
+            )
 
         # 7. Optional reversible PII restoration on outgoing response
         pii_restored = False

@@ -260,6 +260,156 @@ _SYNONYM_MAP: dict[str, str] = {
 }
 
 _TOKEN_RE = re.compile(r"[a-z0-9_<>]+")
+_PLACEHOLDER_STRIP_RE = re.compile(r"<[A-Za-z_]+_\d+>")
+_NUMERIC_LITERAL_RE = re.compile(r"\b\d+(?:[.,]\d+)*\b")
+_THOUSAND_SEP_RE = re.compile(r"^\d{1,3}(?:[.,]\d{3})+$")
+_POLARITY_WORD_RE = re.compile(r"[a-z]+(?:'[a-z]+)?")
+
+_NEGATION_TOKENS: frozenset[str] = frozenset(
+    {
+        "not",
+        "no",
+        "never",
+        "dont",
+        "don't",
+        "doesnt",
+        "doesn't",
+        "didnt",
+        "didn't",
+        "wont",
+        "won't",
+        "cannot",
+        "can't",
+        "cant",
+        "shouldnt",
+        "shouldn't",
+        "mustnt",
+        "mustn't",
+        "without",
+        "avoid",
+        "tidak",
+        "tak",
+        "bukan",
+        "jangan",
+        "belum",
+        "tanpa",
+        "dilarang",
+        "larang",
+        "hindari",
+    }
+)
+
+_POLARITY_AXES: dict[str, str] = {
+    # Enable / Disable
+    "enable": "activate:+",
+    "enabled": "activate:+",
+    "enabling": "activate:+",
+    "aktifkan": "activate:+",
+    "mengaktifkan": "activate:+",
+    "nyalakan": "activate:+",
+    "hidupkan": "activate:+",
+    "start": "activate:+",
+    "mulai": "activate:+",
+    "disable": "activate:-",
+    "disabled": "activate:-",
+    "disabling": "activate:-",
+    "nonaktifkan": "activate:-",
+    "menonaktifkan": "activate:-",
+    "matikan": "activate:-",
+    "stop": "activate:-",
+    "hentikan": "activate:-",
+    # Permission / Prohibition
+    "allow": "permission:+",
+    "allowed": "permission:+",
+    "permit": "permission:+",
+    "izinkan": "permission:+",
+    "diizinkan": "permission:+",
+    "boleh": "permission:+",
+    "diperbolehkan": "permission:+",
+    "approve": "permission:+",
+    "setujui": "permission:+",
+    "grant": "permission:+",
+    "accept": "permission:+",
+    "terima": "permission:+",
+    "deny": "permission:-",
+    "denied": "permission:-",
+    "forbid": "permission:-",
+    "forbidden": "permission:-",
+    "prohibit": "permission:-",
+    "prohibited": "permission:-",
+    "larang": "permission:-",
+    "dilarang": "permission:-",
+    "reject": "permission:-",
+    "tolak": "permission:-",
+    "revoke": "permission:-",
+    "cabut": "permission:-",
+    "disallow": "permission:-",
+    # Obligation / Exemption
+    "must": "obligation:+",
+    "harus": "obligation:+",
+    "wajib": "obligation:+",
+    "mandatory": "obligation:+",
+    "required": "obligation:+",
+    "jangan": "obligation:-",
+    "optional": "obligation:-",
+    "opsional": "obligation:-",
+    # Mutation / Direction
+    "add": "mutation:+",
+    "tambah": "mutation:+",
+    "tambahkan": "mutation:+",
+    "create": "mutation:+",
+    "insert": "mutation:+",
+    "increase": "mutation:+",
+    "naikkan": "mutation:+",
+    "tingkatkan": "mutation:+",
+    "open": "mutation:+",
+    "buka": "mutation:+",
+    "delete": "mutation:-",
+    "remove": "mutation:-",
+    "hapus": "mutation:-",
+    "drop": "mutation:-",
+    "decrease": "mutation:-",
+    "turunkan": "mutation:-",
+    "close": "mutation:-",
+    "tutup": "mutation:-",
+    # Cryptography direction
+    "encrypt": "crypto:+",
+    "enkripsi": "crypto:+",
+    "encode": "crypto:+",
+    "decrypt": "crypto:-",
+    "dekripsi": "crypto:-",
+    "decode": "crypto:-",
+    # Boolean literals
+    "true": "bool:+",
+    "yes": "bool:+",
+    "ya": "bool:+",
+    "false": "bool:-",
+    "no": "bool:-",
+    "tidak": "bool:-",
+}
+
+
+def extract_semantic_guard_fingerprint(text: str) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Extract polarity/negation tags and normalized numeric literals to block false hits."""
+    cleaned = _PLACEHOLDER_STRIP_RE.sub(" ", text).lower()
+
+    nums: list[str] = []
+    for raw_num in _NUMERIC_LITERAL_RE.findall(cleaned):
+        if _THOUSAND_SEP_RE.match(raw_num):
+            nums.append(raw_num.replace(".", "").replace(",", ""))
+        else:
+            nums.append(raw_num)
+    numeric_fp = tuple(sorted(nums))
+
+    polarity_tags: set[str] = set()
+    for word in _POLARITY_WORD_RE.findall(cleaned):
+        if word in _NEGATION_TOKENS:
+            polarity_tags.add("NEG")
+        axis_tag = _POLARITY_AXES.get(word)
+        if axis_tag is not None:
+            polarity_tags.add(axis_tag)
+
+    return frozenset(polarity_tags), numeric_fp
 
 
 def normalize_for_exact_hash(text: str) -> str:
@@ -387,6 +537,8 @@ class _HotCacheEntry:
     completion_tokens_est: int
     expires_at: float
     vector: np.ndarray
+    polarity_fp: frozenset[str]
+    numeric_fp: tuple[str, ...]
 
 
 class _ScopeVectorIndex:
@@ -490,8 +642,16 @@ class SemanticCache:
             )
 
     @staticmethod
-    def _make_scope_key(model: str, system_prompt: str) -> str:
-        raw = f"{model}::{normalize_for_exact_hash(system_prompt)}"
+    def _make_scope_key(
+        model: str,
+        system_prompt: str,
+        tenant_scope: str = "default",
+        history_hash: str = "",
+    ) -> str:
+        raw = (
+            f"{model}::{tenant_scope}::{history_hash}::"
+            f"{normalize_for_exact_hash(system_prompt)}"
+        )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     @staticmethod
@@ -510,7 +670,7 @@ class SemanticCache:
         rows = conn.execute(
             """
             SELECT id, exact_hash, response_text, provider, model, embedding,
-                   prompt_tokens_est, completion_tokens_est, expires_at
+                   prompt_tokens_est, completion_tokens_est, expires_at, prompt_text
             FROM semantic_cache
             WHERE scope_key = ? AND expires_at > ?
             ORDER BY created_at ASC
@@ -522,6 +682,7 @@ class SemanticCache:
         for r in rows:
             vec = np.frombuffer(r[5], dtype=np.float32)
             if vec.shape == (self.vectorizer.dim,):
+                polarity_fp, numeric_fp = extract_semantic_guard_fingerprint(str(r[9]))
                 idx.entries.append(
                     _HotCacheEntry(
                         entry_id=int(r[0]),
@@ -533,6 +694,8 @@ class SemanticCache:
                         completion_tokens_est=int(r[7]),
                         expires_at=float(r[8]),
                         vector=vec.copy(),
+                        polarity_fp=polarity_fp,
+                        numeric_fp=numeric_fp,
                     )
                 )
         idx.rebuild_arrays()
@@ -561,10 +724,18 @@ class SemanticCache:
         model: str,
         system_prompt: str = "",
         threshold: float | None = None,
+        *,
+        tenant_scope: str = "default",
+        history_hash: str = "",
     ) -> CacheLookupResult | None:
-        """Check in-memory O(1) exact-hash fast path first, then contiguous BLAS cosine lookup."""
+        """Check in-memory O(1) exact-hash fast path first, then guarded BLAS cosine lookup."""
         active_threshold = threshold if threshold is not None else self.default_threshold
-        scope_key = self._make_scope_key(model, system_prompt)
+        scope_key = self._make_scope_key(
+            model,
+            system_prompt,
+            tenant_scope=tenant_scope,
+            history_hash=history_hash,
+        )
         exact_hash = self._make_exact_hash(scope_key, prompt)
         now = time.time()
 
@@ -588,23 +759,33 @@ class SemanticCache:
                     completion_tokens_est=exact_entry.completion_tokens_est,
                 )
 
-            # 2. Contiguous float32 BLAS SGEMV cosine similarity lookup
+            # 2. Contiguous float32 BLAS SGEMV cosine similarity lookup with polarity/numeric guard
             query_vec = self.vectorizer.encode(prompt)
             similarities = scope_idx.matrix @ query_vec
-            best_idx = int(np.argmax(similarities))
-            best_sim = float(np.clip(similarities[best_idx], -1.0, 1.0))
+            candidate_indices = np.flatnonzero(similarities >= active_threshold)
+            if candidate_indices.size == 0:
+                return None
 
-            if best_sim >= active_threshold:
-                best_entry = scope_idx.entries[best_idx]
-                self._record_hit_locked(conn, best_entry.entry_id)
+            q_polarity, q_numeric = extract_semantic_guard_fingerprint(prompt)
+            if candidate_indices.size > 1:
+                order = np.argsort(similarities[candidate_indices])[::-1]
+                candidate_indices = candidate_indices[order]
+
+            for idx_val in candidate_indices:
+                cand_idx = int(idx_val)
+                cand_entry = scope_idx.entries[cand_idx]
+                if cand_entry.numeric_fp != q_numeric or cand_entry.polarity_fp != q_polarity:
+                    continue
+                best_sim = float(np.clip(similarities[cand_idx], -1.0, 1.0))
+                self._record_hit_locked(conn, cand_entry.entry_id)
                 return CacheLookupResult(
-                    response_text=best_entry.response_text,
+                    response_text=cand_entry.response_text,
                     similarity=round(best_sim, 4),
                     exact_hit=False,
-                    provider=best_entry.provider,
-                    model=best_entry.model,
-                    prompt_tokens_est=best_entry.prompt_tokens_est,
-                    completion_tokens_est=best_entry.completion_tokens_est,
+                    provider=cand_entry.provider,
+                    model=cand_entry.model,
+                    prompt_tokens_est=cand_entry.prompt_tokens_est,
+                    completion_tokens_est=cand_entry.completion_tokens_est,
                 )
             return None
 
@@ -618,15 +799,24 @@ class SemanticCache:
         prompt_tokens_est: int = 0,
         completion_tokens_est: int = 0,
         ttl_seconds: int | None = None,
+        *,
+        tenant_scope: str = "default",
+        history_hash: str = "",
     ) -> None:
         """Persist a redacted prompt/response pair to SQLite and update the hot RAM index."""
         ttl = ttl_seconds if ttl_seconds is not None else self.ttl_seconds
         now = time.time()
         expires_at = now + ttl
-        scope_key = self._make_scope_key(model, system_prompt)
+        scope_key = self._make_scope_key(
+            model,
+            system_prompt,
+            tenant_scope=tenant_scope,
+            history_hash=history_hash,
+        )
         exact_hash = self._make_exact_hash(scope_key, prompt)
         vec = self.vectorizer.encode(prompt)
         embedding = vec.tobytes()
+        polarity_fp, numeric_fp = extract_semantic_guard_fingerprint(prompt)
 
         with self._lock:
             conn = self._ensure_connected()
@@ -698,6 +888,8 @@ class SemanticCache:
                         completion_tokens_est=completion_tokens_est,
                         expires_at=expires_at,
                         vector=vec,
+                        polarity_fp=polarity_fp,
+                        numeric_fp=numeric_fp,
                     )
                 )
                 scope_idx.rebuild_arrays()
