@@ -929,6 +929,7 @@ def create_app(
                     },
                 )
         effective_max_tokens = payload.max_tokens
+        reserved_usd = 0.0
         if (
             not is_admin
             and effective_max_tokens is not None
@@ -1198,6 +1199,27 @@ def create_app(
                     headers=sse_headers,
                 )
 
+            # 6A-1. Atomic pre-debit so parallel requests cannot pass the same budget gate
+            if active_tenant is not None:
+                reservation = tenant_store.reserve_budget(active_tenant, est_req_cost)
+                if not reservation.allowed:
+                    return JSONResponse(
+                        status_code=402,
+                        content={
+                            "error": {
+                                "message": (
+                                    f"Tenant '{active_tenant.tenant_id}' exceeded monthly USD "
+                                    f"budget cap ({reservation.spent_usd:.4f}/"
+                                    f"{reservation.cap_usd:.4f} USD for "
+                                    f"{reservation.period})."
+                                ),
+                                "type": "budget_exceeded_error",
+                                "code": reservation.reason,
+                            }
+                        },
+                    )
+                reserved_usd = reservation.reserved_usd
+
             try:
                 stream_prov, stream_model, stream_warn, fallback_used, chunk_iter = (
                     await router.stream(
@@ -1212,6 +1234,8 @@ def create_app(
                     )
                 )
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                if active_tenant is not None and reserved_usd > 0:
+                    tenant_store.settle_budget(active_tenant.tenant_id, reserved_usd, 0.0)
                 safe_detail = _format_safe_provider_error(exc)
                 return JSONResponse(
                     status_code=502,
@@ -1312,6 +1336,12 @@ def create_app(
                         action_taken=action_taken,
                         redacted_prompt_preview=redacted_prompt_preview,
                     )
+                    if active_tenant is not None:
+                        tenant_store.settle_budget(
+                            active_tenant.tenant_id,
+                            reserved_usd,
+                            estimate_cost_usd(stream_model, p_tok, c_tok),
+                        )
                     error_event = {
                         "error": {
                             "message": f"Upstream stream interrupted ({safe_detail}).",
@@ -1385,8 +1415,10 @@ def create_app(
                     )
 
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-                if active_tenant is not None and est_cost > 0:
-                    tenant_store.record_spend(active_tenant.tenant_id, est_cost)
+                if active_tenant is not None:
+                    tenant_store.settle_budget(
+                        active_tenant.tenant_id, reserved_usd, est_cost
+                    )
                 telemetry.record(
                     provider=stream_prov,
                     model=stream_model,
@@ -1449,6 +1481,27 @@ def create_app(
                 )
                 coalesce_key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
+            # Atomic pre-debit: closes the check-then-spend race under parallel load
+            if active_tenant is not None:
+                reservation = tenant_store.reserve_budget(active_tenant, est_req_cost)
+                if not reservation.allowed:
+                    return JSONResponse(
+                        status_code=402,
+                        content={
+                            "error": {
+                                "message": (
+                                    f"Tenant '{active_tenant.tenant_id}' exceeded monthly USD "
+                                    f"budget cap ({reservation.spent_usd:.4f}/"
+                                    f"{reservation.cap_usd:.4f} USD for "
+                                    f"{reservation.period})."
+                                ),
+                                "type": "budget_exceeded_error",
+                                "code": reservation.reason,
+                            }
+                        },
+                    )
+                reserved_usd = reservation.reserved_usd
+
             try:
                 provider_result = await router.generate(
                     messages=redacted_messages,
@@ -1462,6 +1515,8 @@ def create_app(
                     response_format=payload.response_format,
                 )
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                if active_tenant is not None and reserved_usd > 0:
+                    tenant_store.settle_budget(active_tenant.tenant_id, reserved_usd, 0.0)
                 safe_detail = _format_safe_provider_error(exc)
                 return JSONResponse(
                     status_code=502,
@@ -1541,8 +1596,8 @@ def create_app(
             else estimate_cost_usd(actual_model, prompt_tokens, completion_tokens)
         )
 
-        if active_tenant is not None and not cache_hit and not coalesced and est_cost > 0:
-            tenant_store.record_spend(active_tenant.tenant_id, est_cost)
+        if active_tenant is not None:
+            tenant_store.settle_budget(active_tenant.tenant_id, reserved_usd, est_cost)
 
         telemetry.record(
             provider=actual_provider,

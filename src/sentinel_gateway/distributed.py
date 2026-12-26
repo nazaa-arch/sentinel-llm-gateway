@@ -14,6 +14,7 @@ import json
 import secrets
 import threading
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +54,14 @@ CREATE TABLE IF NOT EXISTS semantic_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_cache_exact ON semantic_cache (exact_hash, scope_key);
 CREATE INDEX IF NOT EXISTS idx_cache_scope_exp ON semantic_cache (scope_key, expires_at);
+"""
+
+_CACHE_VECTOR_SCHEMA = """
+CREATE EXTENSION IF NOT EXISTS vector;
+ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS embedding_vector vector(1024);
+CREATE INDEX IF NOT EXISTS idx_cache_embedding_hnsw
+    ON semantic_cache USING hnsw (embedding_vector vector_cosine_ops)
+    WHERE embedding_vector IS NOT NULL;
 """
 
 _TELEMETRY_SCHEMA = """
@@ -185,8 +194,9 @@ class PostgresSemanticCache:
         self._db = _PgPool(dsn)
 
     def initialize(self) -> None:
-        for statement in (_CACHE_SCHEMA,):
-            self._db.execute(statement)
+        self._db.execute(_CACHE_SCHEMA)
+        with suppress(Exception):
+            self._db.execute(_CACHE_VECTOR_SCHEMA)
 
     def _embedding_signature(self) -> str:
         return f"{self.embedder.name}:{self.embedder.version}:{self.embedder.dim}"
@@ -778,6 +788,87 @@ class PostgresTenantStore:
             """,
             (tenant_id, _utc_period(now), max(0.0, cost_usd)),
         )
+
+    def reserve_budget(
+        self,
+        tenant: TenantRecord,
+        estimated_cost_usd: float,
+        *,
+        now: datetime | None = None,
+    ) -> BudgetDecision:
+        """Atomically pre-debit the estimate in one statement so replicas cannot overspend."""
+        period = _utc_period(now)
+        amount = max(0.0, estimated_cost_usd)
+        cap = tenant.monthly_usd_cap
+        if cap <= 0:
+            return BudgetDecision(
+                allowed=False,
+                reason="monthly_usd_cap_exceeded",
+                period=period,
+                spent_usd=0.0,
+                projected_usd=amount,
+                cap_usd=cap,
+            )
+        rows = self._db.execute(
+            """
+            INSERT INTO tenant_usage (tenant_id, period, spent_usd, request_count)
+            SELECT %s, %s, %s, 1
+            WHERE %s <= %s
+            ON CONFLICT (tenant_id, period) DO UPDATE SET
+                spent_usd = tenant_usage.spent_usd + EXCLUDED.spent_usd,
+                request_count = tenant_usage.request_count + 1
+            WHERE tenant_usage.spent_usd + EXCLUDED.spent_usd <= %s
+            RETURNING spent_usd
+            """,
+            (tenant.tenant_id, period, amount, amount, cap, cap),
+        )
+        if not rows:
+            current = self._db.execute(
+                "SELECT spent_usd FROM tenant_usage WHERE tenant_id = %s AND period = %s",
+                (tenant.tenant_id, period),
+            )
+            spent = float(current[0][0]) if current else 0.0
+            return BudgetDecision(
+                allowed=False,
+                reason="monthly_usd_cap_exceeded",
+                period=period,
+                spent_usd=round(spent, 6),
+                projected_usd=round(spent + amount, 6),
+                cap_usd=cap,
+            )
+        spent_after = float(rows[0][0])
+        return BudgetDecision(
+            allowed=True,
+            reason="ok",
+            period=period,
+            spent_usd=round(spent_after - amount, 6),
+            projected_usd=round(spent_after, 6),
+            cap_usd=cap,
+            reserved_usd=amount,
+        )
+
+    def settle_budget(
+        self,
+        tenant_id: str,
+        reserved_usd: float,
+        actual_usd: float,
+        *,
+        now: datetime | None = None,
+    ) -> float:
+        """Reconcile a reservation with the real cost; returns the applied delta in USD."""
+        delta = max(0.0, actual_usd) - max(0.0, reserved_usd)
+        if abs(delta) < 1e-9:
+            return 0.0
+        self._db.execute(
+            """
+            INSERT INTO tenant_usage (tenant_id, period, spent_usd, request_count)
+            VALUES (%s, %s, %s, 0)
+            ON CONFLICT (tenant_id, period) DO UPDATE SET
+                spent_usd = GREATEST(0.0, tenant_usage.spent_usd + %s)
+            """,
+            (tenant_id, _utc_period(now), max(0.0, delta), delta),
+        )
+        return delta
 
     def close(self) -> None:
         self._db.close()

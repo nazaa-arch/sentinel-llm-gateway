@@ -7,6 +7,7 @@ import hmac
 import secrets
 import sqlite3
 import threading
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +47,7 @@ class BudgetDecision:
     spent_usd: float
     projected_usd: float
     cap_usd: float
+    reserved_usd: float = 0.0
 
 
 class TenantStore:
@@ -295,6 +297,100 @@ class TenantStore:
                     """,
                     (tenant_id, period, max(0.0, cost_usd)),
                 )
+
+    def reserve_budget(
+        self,
+        tenant: TenantRecord,
+        estimated_cost_usd: float,
+        *,
+        now: datetime | None = None,
+    ) -> BudgetDecision:
+        """Atomically pre-debit ``estimated_cost_usd`` so parallel requests cannot overspend.
+
+        The read-modify-write runs under ``BEGIN IMMEDIATE`` together with the in-process
+        lock, so concurrent callers observe a serialized ledger instead of the
+        check-then-spend race of :meth:`check_budget` + :meth:`record_spend`.
+        Callers must reconcile the difference with :meth:`settle_budget`.
+        """
+        period = _utc_period(now)
+        amount = max(0.0, estimated_cost_usd)
+        cap = tenant.monthly_usd_cap
+        if cap <= 0:
+            return BudgetDecision(
+                allowed=False,
+                reason="monthly_usd_cap_exceeded",
+                period=period,
+                spent_usd=0.0,
+                projected_usd=amount,
+                cap_usd=cap,
+            )
+
+        with self._lock:
+            conn = self._ensure_connected()
+            with suppress(sqlite3.OperationalError):
+                conn.execute("BEGIN IMMEDIATE;")
+            with conn:
+                row = conn.execute(
+                    "SELECT spent_usd FROM tenant_usage WHERE tenant_id = ? AND period = ?",
+                    (tenant.tenant_id, period),
+                ).fetchone()
+                spent = float(row[0]) if row else 0.0
+                projected = round(spent + amount, 6)
+                if projected > cap:
+                    return BudgetDecision(
+                        allowed=False,
+                        reason="monthly_usd_cap_exceeded",
+                        period=period,
+                        spent_usd=round(spent, 6),
+                        projected_usd=projected,
+                        cap_usd=cap,
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO tenant_usage (tenant_id, period, spent_usd, request_count)
+                    VALUES (?, ?, ?, 1)
+                    ON CONFLICT(tenant_id, period) DO UPDATE SET
+                        spent_usd = spent_usd + excluded.spent_usd,
+                        request_count = request_count + 1
+                    """,
+                    (tenant.tenant_id, period, amount),
+                )
+        return BudgetDecision(
+            allowed=True,
+            reason="ok",
+            period=period,
+            spent_usd=round(spent, 6),
+            projected_usd=projected,
+            cap_usd=cap,
+            reserved_usd=amount,
+        )
+
+    def settle_budget(
+        self,
+        tenant_id: str,
+        reserved_usd: float,
+        actual_usd: float,
+        *,
+        now: datetime | None = None,
+    ) -> float:
+        """Reconcile a reservation with the real cost; returns the applied delta in USD."""
+        period = _utc_period(now)
+        delta = max(0.0, actual_usd) - max(0.0, reserved_usd)
+        if abs(delta) < 1e-9:
+            return 0.0
+        with self._lock:
+            conn = self._ensure_connected()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO tenant_usage (tenant_id, period, spent_usd, request_count)
+                    VALUES (?, ?, ?, 0)
+                    ON CONFLICT(tenant_id, period) DO UPDATE SET
+                        spent_usd = MAX(0.0, tenant_usage.spent_usd + ?)
+                    """,
+                    (tenant_id, period, max(0.0, delta), delta),
+                )
+        return delta
 
     def close(self) -> None:
         with self._lock:

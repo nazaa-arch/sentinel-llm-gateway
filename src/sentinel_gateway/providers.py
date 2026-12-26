@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 from collections.abc import AsyncIterator
@@ -15,6 +16,8 @@ import httpx
 
 from sentinel_gateway.config import ProviderName, Settings
 from sentinel_gateway.schemas import ChatMessage
+
+logger = logging.getLogger(__name__)
 
 # Reference pricing (USD per 1,000 tokens: prompt_rate, completion_rate)
 MODEL_PRICING_PER_1K: dict[str, tuple[float, float]] = {
@@ -775,6 +778,119 @@ class AnthropicProvider:
             finish_reason=str(data.get("stop_reason") or "stop"),
         )
 
+    def _build_stream_payload(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
+        tools: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        system = "\n".join(
+            m.text_content() for m in messages if m.role in {"system", "developer"}
+        )
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "assistant" if m.role == "assistant" else "user",
+                    "content": m.content,
+                }
+                for m in messages
+                if m.role not in {"system", "developer"}
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens or 512,
+            "stream": True,
+        }
+        if system:
+            payload["system"] = system
+        if tools:
+            payload["tools"] = tools
+        return payload
+
+    async def stream_events(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream normalized content / tool-call / finish events from the Messages API."""
+        payload = self._build_stream_payload(
+            messages, model, temperature, max_tokens, tools
+        )
+        headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        async with (
+            _borrow_http_client(self._client, self.timeout) as client,
+            client.stream(
+                "POST", f"{self.base_url}/messages", json=payload, headers=headers
+            ) as resp,
+        ):
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw:
+                    continue
+                data = json.loads(raw)
+                event_type = data.get("type")
+                if event_type == "content_block_start":
+                    block = data.get("content_block") or {}
+                    if block.get("type") == "tool_use":
+                        yield {
+                            "type": "tool_call_delta",
+                            "index": data.get("index", 0),
+                            "id": block.get("id"),
+                            "name": block.get("name"),
+                            "arguments": "",
+                        }
+                    elif block.get("text"):
+                        yield {"type": "content", "content": block["text"]}
+                elif event_type == "content_block_delta":
+                    delta = data.get("delta") or {}
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        yield {"type": "content", "content": delta["text"]}
+                    elif delta.get("type") == "input_json_delta":
+                        yield {
+                            "type": "tool_call_delta",
+                            "index": data.get("index", 0),
+                            "arguments": delta.get("partial_json") or "",
+                        }
+                elif event_type == "message_delta":
+                    delta = data.get("delta") or {}
+                    if delta.get("stop_reason"):
+                        yield {
+                            "type": "finish",
+                            "reason": delta["stop_reason"],
+                            "usage": data.get("usage"),
+                        }
+                elif event_type == "message_stop":
+                    yield {"type": "finish", "reason": "stop"}
+
+    async def stream_complete(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield only assistant text deltas for the OpenAI-compatible SSE path."""
+        async for event in self.stream_events(
+            messages, model, temperature, max_tokens, tools=tools
+        ):
+            if event["type"] == "content" and event.get("content"):
+                yield event["content"]
+
 
 def _format_safe_provider_error(exc: Exception) -> str:
     """Return a sanitized error summary that never leaks API keys, URLs, or stack traces."""
@@ -902,107 +1018,189 @@ class ProviderRouter:
         tool_choice: str | dict[str, Any] | None = None,
         response_format: dict[str, Any] | None = None,
     ) -> ProviderResult:
+        attempts: list[tuple[ProviderName, str]] = [(provider, model)]
+        attempts.extend(self.fallback_candidates(provider))
+
+        last_exc: Exception | None = None
+        for index, (attempt_provider, attempt_model) in enumerate(attempts):
+            try:
+                result = await self._invoke_provider(
+                    messages,
+                    attempt_provider,
+                    attempt_model,
+                    temperature,
+                    max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                )
+            except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
+                last_exc = exc
+                if index + 1 < len(attempts):
+                    logger.warning(
+                        "Provider '%s' failed (%s); failing over to '%s'.",
+                        attempt_provider,
+                        _format_safe_provider_error(exc),
+                        attempts[index + 1][0],
+                    )
+                continue
+            if index > 0:
+                return replace(
+                    result,
+                    fallback_used=True,
+                    warning=(
+                        f"Upstream provider '{provider}' unavailable "
+                        f"({_format_safe_provider_error(last_exc)}); "
+                        f"served by fallback provider '{attempt_provider}'."
+                    ),
+                )
+            return result
+
+        allow_fallback = (
+            self.settings.fallback_to_local_demo
+            and self.settings.environment.lower() != "production"
+        )
+        if not allow_fallback:
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError(f"Provider '{provider}' is unavailable")
+        fallback = await self.local_demo.complete(
+            messages, "sentinel-demo-v1", temperature, max_tokens
+        )
+        return ProviderResult(
+            content=fallback.content,
+            provider=fallback.provider,
+            model=fallback.model,
+            prompt_tokens=fallback.prompt_tokens,
+            completion_tokens=fallback.completion_tokens,
+            fallback_used=True,
+            warning=(
+                f"Upstream provider '{provider}' unavailable "
+                f"({_format_safe_provider_error(last_exc) if last_exc else 'no adapter'}); "
+                "fell back to local-demo."
+            ),
+        )
+
+    async def _invoke_provider(
+        self,
+        messages: list[ChatMessage],
+        provider: ProviderName,
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> ProviderResult:
+        """Call exactly one provider adapter, letting its error propagate to the chain."""
         if provider == "local-demo":
             return await self.local_demo.complete(messages, model, temperature, max_tokens)
 
         client = self._get_http_client()
-        try:
-            if provider == "ollama":
-                adapter = OllamaProvider(
-                    self.settings.ollama_base_url,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                )
-                return await adapter.complete(
-                    messages,
-                    model,
-                    temperature,
-                    max_tokens,
-                    tools=tools,
-                    response_format=response_format,
-                )
-            if provider == "gemini":
-                if not self.settings.gemini_api_key:
-                    raise RuntimeError("SENTINEL_GEMINI_API_KEY is not configured")
-                adapter_g = GeminiProvider(
-                    self.settings.gemini_api_key,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                )
-                return await adapter_g.complete(messages, model, temperature, max_tokens)
-            if provider == "openai":
-                if not self.settings.openai_api_key:
-                    raise RuntimeError("SENTINEL_OPENAI_API_KEY is not configured")
-                adapter_o = OpenAIProvider(
-                    self.settings.openai_api_key,
-                    self.settings.openai_base_url,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                )
-                return await adapter_o.complete(
-                    messages,
-                    model,
-                    temperature,
-                    max_tokens,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    response_format=response_format,
-                )
-            if provider == "deepseek":
-                if not self.settings.deepseek_api_key:
-                    raise RuntimeError("SENTINEL_DEEPSEEK_API_KEY is not configured")
-                adapter_d = OpenAIProvider(
-                    self.settings.deepseek_api_key,
-                    self.settings.deepseek_base_url,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                )
-                result = await adapter_d.complete(
-                    messages,
-                    model,
-                    temperature,
-                    max_tokens,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    response_format=response_format,
-                )
-                return replace(result, provider="deepseek")
-            if provider == "anthropic":
-                if not self.settings.anthropic_api_key:
-                    raise RuntimeError("SENTINEL_ANTHROPIC_API_KEY is not configured")
-                adapter_a = AnthropicProvider(
-                    self.settings.anthropic_api_key,
-                    self.settings.anthropic_base_url,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                )
-                return await adapter_a.complete(
-                    messages, model, temperature, max_tokens, tools=tools
-                )
-        except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
-            allow_fallback = (
-                self.settings.fallback_to_local_demo
-                and self.settings.environment.lower() != "production"
+        if provider == "ollama":
+            return await OllamaProvider(
+                self.settings.ollama_base_url,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).complete(
+                messages,
+                model,
+                temperature,
+                max_tokens,
+                tools=tools,
+                response_format=response_format,
             )
-            if not allow_fallback:
-                raise
-            fallback = await self.local_demo.complete(
-                messages, "sentinel-demo-v1", temperature, max_tokens
+        if provider == "gemini":
+            if not self.settings.gemini_api_key:
+                raise RuntimeError("SENTINEL_GEMINI_API_KEY is not configured")
+            return await GeminiProvider(
+                self.settings.gemini_api_key,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).complete(
+                messages, model, temperature, max_tokens, tools=tools
             )
-            return ProviderResult(
-                content=fallback.content,
-                provider=fallback.provider,
-                model=fallback.model,
-                prompt_tokens=fallback.prompt_tokens,
-                completion_tokens=fallback.completion_tokens,
-                fallback_used=True,
-                warning=(
-                    f"Upstream provider '{provider}' unavailable "
-                    f"({_format_safe_provider_error(exc)}); fell back to local-demo."
-                ),
+        if provider == "openai":
+            if not self.settings.openai_api_key:
+                raise RuntimeError("SENTINEL_OPENAI_API_KEY is not configured")
+            return await OpenAIProvider(
+                self.settings.openai_api_key,
+                self.settings.openai_base_url,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).complete(
+                messages,
+                model,
+                temperature,
+                max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
             )
+        if provider == "deepseek":
+            if not self.settings.deepseek_api_key:
+                raise RuntimeError("SENTINEL_DEEPSEEK_API_KEY is not configured")
+            result = await OpenAIProvider(
+                self.settings.deepseek_api_key,
+                self.settings.deepseek_base_url,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).complete(
+                messages,
+                model,
+                temperature,
+                max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+            )
+            return replace(result, provider="deepseek")
+        if provider == "anthropic":
+            if not self.settings.anthropic_api_key:
+                raise RuntimeError("SENTINEL_ANTHROPIC_API_KEY is not configured")
+            return await AnthropicProvider(
+                self.settings.anthropic_api_key,
+                self.settings.anthropic_base_url,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).complete(messages, model, temperature, max_tokens, tools=tools)
 
         return await self.local_demo.complete(messages, model, temperature, max_tokens)
+
+    def fallback_candidates(self, primary: ProviderName) -> list[tuple[ProviderName, str]]:
+        """Resolve the configured cross-provider failover chain for ``primary``."""
+        raw = (self.settings.provider_fallback_chain or "").strip()
+        limit = self.settings.provider_fallback_max
+        if not raw or limit <= 0:
+            return []
+        chain: list[tuple[ProviderName, str]] = []
+        for entry in raw.split(","):
+            name = entry.strip().lower()
+            if not name or name == primary or not self._provider_ready(name):
+                continue
+            if any(name == existing for existing, _ in chain):
+                continue
+            chain.append((name, self.resolve_provider_and_model(name, None)[1]))  # type: ignore[arg-type]
+            if len(chain) >= limit:
+                break
+        return chain
+
+    def _provider_ready(self, name: str) -> bool:
+        """Return True when ``name`` has the credentials/endpoint it needs to be called."""
+        if name == "local-demo":
+            return True
+        if name == "ollama":
+            return bool(self.settings.ollama_base_url)
+        if name == "gemini":
+            return bool(self.settings.gemini_api_key)
+        if name == "openai":
+            return bool(self.settings.openai_api_key)
+        if name == "anthropic":
+            return bool(self.settings.anthropic_api_key)
+        if name == "deepseek":
+            return bool(self.settings.deepseek_api_key)
+        return False
 
     async def generate(
         self,
@@ -1082,108 +1280,159 @@ class ProviderRouter:
                 self.local_demo.stream_complete(messages, model, temperature, max_tokens),
             )
 
-        client = self._get_http_client()
-        try:
-            if provider == "ollama":
-                raw_iter = OllamaProvider(
-                    self.settings.ollama_base_url,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                ).stream_complete(
+        attempts: list[tuple[ProviderName, str]] = [(provider, model)]
+        attempts.extend(self.fallback_candidates(provider))
+
+        last_exc: Exception | None = None
+        for index, (attempt_provider, attempt_model) in enumerate(attempts):
+            try:
+                raw_iter = self._build_stream(
+                    attempt_provider,
+                    attempt_model,
                     messages,
-                    model,
-                    temperature,
-                    max_tokens,
-                    tools=tools,
-                    response_format=response_format,
-                )
-            elif provider == "gemini":
-                if not self.settings.gemini_api_key:
-                    raise RuntimeError("SENTINEL_GEMINI_API_KEY is not configured")
-                raw_iter = GeminiProvider(
-                    self.settings.gemini_api_key,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                ).stream_complete(
-                    messages, model, temperature, max_tokens, tools=tools
-                )
-            elif provider == "anthropic":
-                raise RuntimeError(
-                    "Anthropic streaming adapter is not yet enabled; use stream=false"
-                )
-            elif provider == "openai":
-                if not self.settings.openai_api_key:
-                    raise RuntimeError("SENTINEL_OPENAI_API_KEY is not configured")
-                raw_iter = OpenAIProvider(
-                    self.settings.openai_api_key,
-                    self.settings.openai_base_url,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                ).stream_complete(
-                    messages,
-                    model,
                     temperature,
                     max_tokens,
                     tools=tools,
                     tool_choice=tool_choice,
                     response_format=response_format,
                 )
-            elif provider == "deepseek":
-                if not self.settings.deepseek_api_key:
-                    raise RuntimeError("SENTINEL_DEEPSEEK_API_KEY is not configured")
-                raw_iter = OpenAIProvider(
-                    self.settings.deepseek_api_key,
-                    self.settings.deepseek_base_url,
-                    self.settings.provider_timeout_seconds,
-                    client=client,
-                ).stream_complete(
-                    messages,
-                    model,
-                    temperature,
-                    max_tokens,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    response_format=response_format,
-                )
-            else:
-                raw_iter = self.local_demo.stream_complete(
-                    messages, model, temperature, max_tokens
-                )
+                # Prime first chunk so connection/auth errors trigger clean fallback
+                # before the gateway commits an HTTP 200 SSE response.
+                aiter = raw_iter.__aiter__()
+                first_chunk = await aiter.__anext__()
+            except StopAsyncIteration:
 
-            # Prime first chunk so connection/auth errors trigger clean fallback before HTTP 200 SSE
-            aiter = raw_iter.__aiter__()
-            first_chunk = await aiter.__anext__()
+                async def _empty() -> AsyncIterator[str]:
+                    if False:
+                        yield ""
 
-            async def _chained() -> AsyncIterator[str]:
-                yield first_chunk
-                async for piece in aiter:
+                return attempt_provider, attempt_model, None, index > 0, _empty()
+            except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
+                last_exc = exc
+                if index + 1 < len(attempts):
+                    logger.warning(
+                        "Streaming provider '%s' failed (%s); failing over to '%s'.",
+                        attempt_provider,
+                        _format_safe_provider_error(exc),
+                        attempts[index + 1][0],
+                    )
+                continue
+
+            async def _chained(
+                _first: str = first_chunk, _iter: Any = aiter
+            ) -> AsyncIterator[str]:
+                yield _first
+                async for piece in _iter:
                     yield piece
 
-            return provider, model, None, False, _chained()
-        except StopAsyncIteration:
+            warn = None
+            if index > 0:
+                warn = (
+                    f"Upstream provider '{provider}' unavailable "
+                    f"({_format_safe_provider_error(last_exc)}); "
+                    f"streamed by fallback provider '{attempt_provider}'."
+                )
+            return attempt_provider, attempt_model, warn, index > 0, _chained()
 
-            async def _empty() -> AsyncIterator[str]:
-                if False:
-                    yield ""
+        allow_fallback = (
+            self.settings.fallback_to_local_demo
+            and self.settings.environment.lower() != "production"
+        )
+        if not allow_fallback:
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError(f"Provider '{provider}' is unavailable")
+        warn = (
+            f"Upstream provider '{provider}' unavailable "
+            f"({_format_safe_provider_error(last_exc) if last_exc else 'no adapter'}); "
+            "fell back to local-demo."
+        )
+        return (
+            "local-demo",
+            "sentinel-demo-v1",
+            warn,
+            True,
+            self.local_demo.stream_complete(
+                messages, "sentinel-demo-v1", temperature, max_tokens
+            ),
+        )
 
-            return provider, model, None, False, _empty()
-        except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
-            allow_fallback = (
-                self.settings.fallback_to_local_demo
-                and self.settings.environment.lower() != "production"
+    def _build_stream(
+        self,
+        provider: ProviderName,
+        model: str,
+        messages: list[ChatMessage],
+        temperature: float,
+        max_tokens: int | None,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> AsyncIterator[str]:
+        """Build the text-chunk iterator for exactly one provider adapter."""
+        client = self._get_http_client()
+        if provider == "ollama":
+            return OllamaProvider(
+                self.settings.ollama_base_url,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).stream_complete(
+                messages,
+                model,
+                temperature,
+                max_tokens,
+                tools=tools,
+                response_format=response_format,
             )
-            if not allow_fallback:
-                raise
-            warn = (
-                f"Upstream provider '{provider}' unavailable "
-                f"({_format_safe_provider_error(exc)}); fell back to local-demo."
+        if provider == "gemini":
+            if not self.settings.gemini_api_key:
+                raise RuntimeError("SENTINEL_GEMINI_API_KEY is not configured")
+            return GeminiProvider(
+                self.settings.gemini_api_key,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).stream_complete(messages, model, temperature, max_tokens, tools=tools)
+        if provider == "anthropic":
+            if not self.settings.anthropic_api_key:
+                raise RuntimeError("SENTINEL_ANTHROPIC_API_KEY is not configured")
+            return AnthropicProvider(
+                self.settings.anthropic_api_key,
+                self.settings.anthropic_base_url,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).stream_complete(messages, model, temperature, max_tokens, tools=tools)
+        if provider == "openai":
+            if not self.settings.openai_api_key:
+                raise RuntimeError("SENTINEL_OPENAI_API_KEY is not configured")
+            return OpenAIProvider(
+                self.settings.openai_api_key,
+                self.settings.openai_base_url,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).stream_complete(
+                messages,
+                model,
+                temperature,
+                max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
             )
-            return (
-                "local-demo",
-                "sentinel-demo-v1",
-                warn,
-                True,
-                self.local_demo.stream_complete(
-                    messages, "sentinel-demo-v1", temperature, max_tokens
-                ),
+        if provider == "deepseek":
+            if not self.settings.deepseek_api_key:
+                raise RuntimeError("SENTINEL_DEEPSEEK_API_KEY is not configured")
+            return OpenAIProvider(
+                self.settings.deepseek_api_key,
+                self.settings.deepseek_base_url,
+                self.settings.provider_timeout_seconds,
+                client=client,
+            ).stream_complete(
+                messages,
+                model,
+                temperature,
+                max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
             )
+        return self.local_demo.stream_complete(messages, model, temperature, max_tokens)

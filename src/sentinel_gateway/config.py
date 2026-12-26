@@ -60,6 +60,10 @@ class Settings(BaseModel):
     deepseek_model: str = "deepseek-chat"
     provider_timeout_seconds: float = Field(default=30.0, gt=0.1)
     fallback_to_local_demo: bool = True
+    # Comma-separated provider chain retried when the primary provider fails in production,
+    # e.g. "deepseek,gemini,openai,ollama". Empty disables cross-provider failover.
+    provider_fallback_chain: str = ""
+    provider_fallback_max: int = Field(default=2, ge=0, le=5)
     data_residency: DataResidency = "auto"
 
     # Guardrails & PII policy (server values act as hard security ceilings for non-admin clients)

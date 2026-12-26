@@ -4,7 +4,7 @@
 
 **OpenAI-compatible AI Guardrails, Indonesian & Global PII Redaction Vault, UU PDP Compliance Catalog Integration, Semantic Cache, and Observability Proxy built with FastAPI.**
 
-Sentinel LLM Gateway sits between client applications and upstream LLM providers (`local-demo`, **Ollama**, **Google Gemini**, and **OpenAI**). It enforces defense-in-depth prompt security, masks sensitive Indonesian & global PII before data leaves your trust boundary, integrates directly with **[`uupdp-mcp-skill`](https://github.com/nazaa-arch/uupdp-mcp-skill)** (`pip install uupdp-mcp-skill`) for article-cited **UU PDP No. 27/2022 & PP No. 33/2026** control mapping, serves semantically equivalent queries from an in-memory BLAS + SQLite vector cache, and records real-time FinOps & security audit telemetry.
+Sentinel LLM Gateway sits between client applications and upstream LLM providers (`local-demo`, **Ollama**, **Google Gemini**, **OpenAI**, **Anthropic**, and **DeepSeek**). It enforces defense-in-depth prompt security, masks sensitive Indonesian & global PII before data leaves your trust boundary, integrates directly with **[`uupdp-mcp-skill`](https://github.com/nazaa-arch/uupdp-mcp-skill)** (`pip install uupdp-mcp-skill`) for article-cited **UU PDP No. 27/2022 & PP No. 33/2026** control mapping, serves semantically equivalent queries from an in-memory BLAS + SQLite/PostgreSQL vector cache, and records real-time FinOps & security audit telemetry.
 
 ---
 
@@ -22,8 +22,10 @@ flowchart LR
     Router --> Demo["Local Demo Engine (Offline)"]
     Router --> Ollama["Ollama (/api/chat)"]
     Router --> Gemini["Google Gemini REST API"]
-    Router --> OpenAI["OpenAI (/v1/chat/completions)"]
-    Demo & Ollama & Gemini & OpenAI --> CacheWrite["Persist Redacted Response + Embedding"]
+     Router --> OpenAI["OpenAI (/v1/chat/completions)"]
+     Router --> Anthropic["Anthropic Messages API"]
+     Router --> DeepSeek["DeepSeek / OpenAI-compatible API"]
+     Demo & Ollama & Gemini & OpenAI & Anthropic & DeepSeek --> CacheWrite["Persist Redacted Response + Embedding"]
     CacheWrite --> Restore
     Restore --> Audit["SQLite Telemetry & Audit Store<br/>(Redacted Preview Only)"]
     Audit --> Client
@@ -68,13 +70,21 @@ flowchart LR
    - **Pasal 4 Specific vs. General PII Tagging**: Automatically classifies detected PII into **Data Pribadi Spesifik** (`Pasal 4 ayat (2)` — `NPWP`, `CARD`, `BANK_ACCOUNT`, triggering `uupdp-034-dpia`) and **Data Pribadi Umum** (`Pasal 4 ayat (3)` — `NIK`, `PHONE`, `EMAIL`, `MENTION`).
    - **Pasal 56 Cross-Border LLM Transfer Detection**: Detects when prompts route to cross-border cloud LLM APIs (`gemini`, `openai`) vs. local/LAN `ollama` and maps applicable article-cited controls (`GET /v1/compliance/uupdp`, `POST /v1/compliance/uupdp/assess`).
 
-7. **Enterprise v2.0 Capabilities (`l2_classifier.py`, `ner.py`, `storage.py`, `tenants.py`, `tools.py`, `observability.py`, `stream_dlp.py`, `deploy/`)**
+ 7. **Enterprise v2.0 Capabilities (`l2_classifier.py`, `ner.py`, `storage.py`, `tenants.py`, `tools.py`, `observability.py`, `stream_dlp.py`, `deploy/`)**
    - **L2 Gray-Zone Classifier (`SENTINEL_L2_BACKEND=heuristic|ollama`)**: Escalates only gray-zone prompts (`warn <= risk < block`) with hashed LRU caching and a 3-failure / 30s circuit breaker.
    - **Unstructured PII NER (`SENTINEL_ENABLE_NER_PII=true`)**: Detects Indonesian/English spelled-out digits (`min_run=8`), RT/RW addresses, DOB, postal codes, and honorific-anchored person names (`Bapak`/`Ibu`/`a.n.`).
    - **Envelope AES-256-GCM Encryption At-Rest (`SENTINEL_MASTER_KEY`)**: Per-row random 256-bit DEK wrapped by KEK with AAD binding, cross-worker HMAC-SHA256 `blind_index`, and idempotent SQLite migration (`scripts/migrate_sqlite_to_encrypted.py --apply --verify`).
    - **Multi-Tenant API Keys & Hard Monthly USD Budget Caps**: Admin CRUD (`/v1/admin/tenants`), salted PBKDF2-SHA256 keys (`snt_...`), key rotation, revocation, and pre-dispatch `HTTP 402` (`monthly_usd_cap_exceeded`) with automatic UTC `YYYY-MM` reset.
    - **Tool-Calling & Indirect Injection Guardrails**: Validates OpenAI `tools` (max 64, 32 KB) and `response_format`, and sanitizes `role="tool"` outputs against indirect prompt injection & PII leaks.
-   - **Observability, Low-TTFT Sliding-Window DLP & Multi-Worker Deploy**: `X-Request-ID` propagation, native Prometheus latency histograms in `/metrics`, `SlidingWindowDLP` (`window >= 24`), Redis pub/sub `CacheInvalidator`, and `deploy/docker-compose.multiworker.yml` + `deploy/nginx.conf`.
+    - **Observability, Low-TTFT Sliding-Window DLP & Multi-Worker Deploy**: `X-Request-ID` propagation, native Prometheus latency histograms in `/metrics`, `SlidingWindowDLP` (`window >= 24`), Redis pub/sub `CacheInvalidator`, and `deploy/docker-compose.multiworker.yml` + `deploy/nginx.conf`.
+
+8. **Release v2.2.0 — distributed storage, embeddings, and provider resilience**
+   - **PostgreSQL + Redis multi-worker mode**: set `SENTINEL_DATABASE_URL=postgresql://...`; install `pip install "sentinel-llm-gateway[postgres]"`. The multi-worker Compose file supplies the PostgreSQL DSN and Redis invalidation URL.
+   - **Pluggable semantic embeddings**: `SENTINEL_SEMANTIC_EMBEDDING_BACKEND=hash|sentence-transformers|openai`, with `SENTINEL_SEMANTIC_EMBEDDING_MODEL`, `SENTINEL_SEMANTIC_EMBEDDING_API_KEY`, and optional dimension guard.
+   - **NER backend selection**: `SENTINEL_NER_BACKEND=rule|statistical` and `SENTINEL_NER_MODEL=...`; statistical NER is lazy-loaded and falls back to deterministic rules when unavailable.
+   - **Provider failover**: `SENTINEL_PROVIDER_FALLBACK_CHAIN=deepseek,gemini,openai,ollama` and `SENTINEL_PROVIDER_FALLBACK_MAX=2` enable cross-provider retries in production. Anthropic Messages streaming and tool-use events are supported.
+   - **Atomic tenant budget reservations**: estimates are pre-debited atomically before an upstream call and reconciled with actual usage afterward, preventing parallel overspend.
+   - **KEK rotation**: run `python scripts/rotate_master_key.py --sqlite data/sentinel_gateway.db --old-key OLD --new-key NEW --apply`, or use `--postgres-url` for PostgreSQL. Use `--dry-run` first; plaintext payloads are never printed.
 
 ---
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -10,6 +12,22 @@ from fastapi.testclient import TestClient
 
 from sentinel_gateway.api import create_app
 from sentinel_gateway.config import Settings
+
+# Windows-only shim: pytest creates its ``tmp_path`` roots with mode 0o700, which some
+# confined Windows sandboxes cannot then write into.  Grant the portable 0o777 default
+# so the suite is runnable everywhere; the shim is a no-op on POSIX platforms.
+if sys.platform == "win32":  # pragma: no cover - platform-specific
+    _real_mkdir = os.mkdir
+    _real_chmod = os.chmod
+
+    def _mkdir(path, mode=0o777, *args, **kwargs):  # noqa: ANN001, ANN202
+        return _real_mkdir(path, 0o777, *args, **kwargs)
+
+    def _chmod(path, mode=0o777, *args, **kwargs):  # noqa: ANN001, ANN202
+        return _real_chmod(path, 0o777, *args, **kwargs)
+
+    os.mkdir = _mkdir
+    os.chmod = _chmod
 
 
 @pytest.fixture()

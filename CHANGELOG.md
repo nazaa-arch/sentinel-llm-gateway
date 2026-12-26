@@ -2,6 +2,16 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [2.3.0] - 2026-12-26 (`update`)
+
+### Production Multi-Worker Readiness (Live Postgres/Redis CI, Atomic Budgets, Anthropic Streaming & Fallback Chains)
+- **Docker Multi-Worker `[postgres]` Fix (`Dockerfile`):** Updated container install to `pip install ".[uupdp,enterprise,postgres]"` so `psycopg` and `psycopg-pool` are preinstalled when running `deploy/docker-compose.multiworker.yml` with `SENTINEL_DATABASE_URL`.
+- **Live PostgreSQL (`pgvector`) + Redis CI & Best-Effort HNSW Indexing (`.github/workflows/ci.yml`, `distributed.py`, `tests/test_postgres_live.py`):** Added live GitHub Actions integration job backed by `pgvector/pgvector:pg16` and `redis:7-alpine`, best-effort `pgvector` HNSW index provisioning with safe `BYTEA` fallback, and end-to-end live Postgres/Redis verification tests.
+- **PostgreSQL KEK Rotation & CLI (`storage.py`, `scripts/rotate_master_key.py`):** Added `EnvelopeCipher.rotate_postgres(...)` and `--dry-run` / `--apply` KEK rotation CLI supporting both `--sqlite` and `--postgres-url`.
+- **Anthropic Streaming & Production Provider Fallback Chain (`providers.py`, `config.py`):** Added native Anthropic Messages API streaming (text deltas, `tool_use`, partial JSON tool arguments, finish events) and configurable `SENTINEL_PROVIDER_FALLBACK_CHAIN` / `SENTINEL_PROVIDER_FALLBACK_MAX` for multi-provider cloud failover in production.
+- **Atomic Tenant Budget Reservation (`tenants.py`, `distributed.py`, `api.py`):** Replaced check-then-record with atomic `reserve_budget(...)` + `settle_budget(...)` across both SQLite and PostgreSQL stores, eliminating TOCTOU race conditions under parallel tenant bursts and refunding reservations on upstream failure.
+- **Operational Docs (`README.md`, `.env.example`):** Documented PostgreSQL/pgvector, neural embeddings, Anthropic/DeepSeek, Statistical NER, fallback chains, atomic budgets, and KEK rotation.
+
 ## [2.2.0] - 2026-12-26 (`update`)
 
 ### Distributed PostgreSQL/pgvector, Neural Embeddings, Anthropic/DeepSeek, KEK Rotation & Streaming Tool Calls

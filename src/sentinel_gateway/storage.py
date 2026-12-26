@@ -155,6 +155,50 @@ class EnvelopeCipher:
         return changed
 
     @staticmethod
+    def rotate_postgres(dsn: str, old_key: str, new_key: str) -> int:
+        """Re-wrap encrypted PostgreSQL cache/audit rows in one transaction.
+
+        Only envelope headers are changed; plaintext content never leaves PostgreSQL.
+        Requires the optional ``postgres`` extra.
+        """
+        try:
+            import psycopg
+        except ImportError as exc:  # pragma: no cover - optional dependency
+            raise RuntimeError(
+                'psycopg is required for PostgreSQL KEK rotation (install "[postgres]").'
+            ) from exc
+
+        old_cipher = EnvelopeCipher.from_base64(old_key)
+        new_cipher = EnvelopeCipher.from_base64(new_key)
+        changed = 0
+        with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+            for table, columns, aad_expr in (
+                ("semantic_cache", ("prompt_text", "response_text"), "scope_key"),
+                ("audit_logs", ("redacted_prompt_preview",), "'audit'"),
+            ):
+                cur.execute(
+                    f"SELECT id, {', '.join(columns)}, {aad_expr} FROM {table} FOR UPDATE"
+                )
+                for row in cur.fetchall():
+                    aad = str(row[-1]).encode()
+                    values: list[bytes | str] = []
+                    touched = False
+                    for blob in row[1:-1]:
+                        if EnvelopeCipher.is_encrypted_blob(blob):
+                            values.append(old_cipher.rewrap(bytes(blob), new_cipher, aad=aad))
+                            touched = True
+                        else:
+                            values.append(blob)
+                    if touched:
+                        sets = ", ".join(f"{column} = %s" for column in columns)
+                        cur.execute(
+                            f"UPDATE {table} SET {sets} WHERE id = %s",
+                            (*values, row[0]),
+                        )
+                        changed += 1
+        return changed
+
+    @staticmethod
     def is_encrypted_blob(value: bytes | str) -> bool:
         return isinstance(value, bytes | bytearray | memoryview) and bytes(value).startswith(
             _MAGIC
