@@ -100,7 +100,7 @@ _NIK_CONTEXT_RE = re.compile(
     r"(?i)\b(?:nik|ktp|e-?ktp|kartu\s+tanda\s+penduduk|nomor\s+induk|identitas)\b"
 )
 _NON_PII_PREFIX_RE = re.compile(
-    r"(?i)(?:ord|order|inv|invoice|trx|txn|ref|sku|po|ticket|id|rp|idr|usd)\s*[:#\-]?\s*$"
+    r"(?i)\b(?:ord|order|inv|invoice|trx|txn|ref|sku|po|ticket|id|rp|idr|usd)\s*[:#\-]?\s*$"
 )
 
 

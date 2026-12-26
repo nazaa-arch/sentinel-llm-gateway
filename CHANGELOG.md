@@ -2,6 +2,17 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [1.5.0] - 2026-12-26 (`update`)
+
+### Security & Bug Fixes (P0 / P1 / P2 Security Review Hardening)
+- **P0 — Mandatory Output Guardrails Across SSE Live, SSE Cache Replay, and JSON (`api.py`):** Expanded `_apply_output_guardrails()` to block inline Markdown images, reference-style Markdown images (`![...][ref]` + `[ref]: ...`), HTML `<img>` tags, and raw upstream PII across **all** response modes (JSON + SSE live + SSE cache replay) before emitting bytes or persisting to `semantic_cache`.
+- **P0 — Server Policy Hard Ceiling (`api.py`, `config.py`):** Server configuration (`policy_mode`, `enable_pii_redaction`, `cache_similarity_threshold`, `provider`, `allow_shared_cache`) now acts as a strict hard ceiling; non-admin clients cannot downgrade guardrails, disable PII redaction, lower cache thresholds, force `shared` cache, or override providers via `sentinel_options`.
+- **P1 — Fixed PII Prefix Word-Boundary Bug (`pii.py`):** Anchored `_NON_PII_PREFIX_RE` with `\b` so ordinary Indonesian phrases like `"yang valid"` / `"sudah valid"` / `"tidak valid"` no longer suppress NIK, PHONE, CARD, or BANK_ACCOUNT detection.
+- **P1 — Semantic Cache Correctness & Bounded Scope Memory (`cache.py`, `api.py`):** Added `provider`, `temperature`, `max_tokens`, and server-side HMAC `pii_signature` to cache scoping, preserved placeholder entity types (`<NIK_1>` vs `<CARD_1>`) in `extract_semantic_guard_fingerprint()`, disabled semantic caching for PII prompts by default (`cache_pii_prompts=False`), and bounded `_scopes` with LRU eviction (`max_scopes=256`).
+- **P1 — Cancellation-Safe Single-Flight (`providers.py`):** Replaced raw shared `asyncio.Future` with `asyncio.Task` + `asyncio.shield(...)` and cleanup callbacks so cancelling a waiter never raises `InvalidStateError` on the leader and cancelling the leader never hangs waiters.
+- **P1 — Honest UU PDP Readiness Checklist (`compliance.py`, `schemas.py`):** Separated `observed_technical_evidence` (explicitly noting `sqlite_plaintext_storage: True` and `encryption_at_rest_verified: False`) from `organizational_attestation` (defaulting to `"unknown"` unless explicitly attested), added `SENTINEL_DATA_RESIDENCY=auto|domestic|cross_border`, and fixed local `openai_base_url` / `.id` host heuristics.
+- **P2 & Hardening:** Added in-memory API/Admin key inputs and `"Server Default"` provider option in Web UI (`static/index.html`), restricted `/v1/models` to configured/callable backends, narrowed provider fallback exception handling and disabled `local-demo` fallback in `production`, enforced `F1 >= 0.99` CI exit-code gate in `eval/run_eval.py`, hashed prompt keys in `GuardrailsEngine` LRU cache, rate-limited `/v1/guard/inspect` and `/v1/compliance/*`, added `GET /ready`, updated `SECURITY.md`, and added `.dockerignore`.
+
 ## [1.4.0] - 2026-12-24 (`update`)
 
 ### Security & Accuracy Hardening

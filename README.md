@@ -291,10 +291,12 @@ python eval/run_perf_benchmark.py
 - **Noisy-OR Multi-Layer Rules + De-obfuscation vs. Fine-Tuned Classifier Guardrails**:
   - *Choice*: Fast deterministic de-obfuscation (Unicode/homoglyph/leetspeak/Base64) combined with weighted bilingual regex surfaces and Noisy-OR probability aggregation.
   - *Trade-off*: Runs in sub-millisecond to low-millisecond latency with deterministic auditability and zero hallucination risk. In high-threat enterprise production, this layer should act as a **fast L1 filter** in front of an asynchronous L2 fine-tuned prompt-guard classifier (e.g., Llama Guard / DeBERTa injection model) for subtle, novel indirect prompt injections.
-- **Privacy Boundary Guarantee**:
-  - Raw PII is redacted *before* semantic cache keying, upstream provider dispatch, and audit log persistence. Even if `restore_pii=True` is requested, the `PIIVault` lives strictly in request-scoped ephemeral memory and is garbage-collected as soon as the HTTP response is returned.
-- **SQLite WAL vs. Distributed Stores**:
-  - SQLite in WAL mode makes single-node deployment and local evaluation frictionless. For horizontal multi-replica deployments behind a load balancer, swap `SemanticCache`, `SlidingWindowRateLimiter`, and `TelemetryStore` to Redis + PostgreSQL (`pgvector`).
+- **Privacy Boundary & Storage Trade-Offs**:
+  - Raw PII is redacted across all message roles (`system`, `user`, `assistant`, `tool`) before upstream dispatch and audit logging; output guardrails sanitize both JSON and SSE streaming responses before emitting bytes or storing in `semantic_cache`, and PII prompts bypass the semantic cache by default (`SENTINEL_CACHE_PII_PROMPTS=false`).
+  - `PIIVault` lives strictly in request-scoped ephemeral memory, and `GuardrailsEngine` hashes prompt keys in its LRU cache. However, SQLite `semantic_cache` and `audit_logs` store plaintext text (use disk/volume encryption or SQLCipher for at-rest encryption).
+- **OpenAI API Scope & Single-Process State**:
+  - `POST /v1/chat/completions` implements the **text chat completions subset** (`messages` string content, `temperature`, `max_tokens`, `stream`, `user`) rather than full multimodal or tool-calling forwarding.
+  - Rate limiter, hot cache index, and telemetry counters are per-process (run a single Uvicorn worker, or swap to Redis + PostgreSQL/`pgvector` for multi-replica deployments). Strict multi-tenant cache isolation requires per-tenant API keys or an authenticated upstream proxy (do not rely solely on unauthenticated `payload.user`).
 
 ---
 
@@ -305,7 +307,7 @@ MIT License — Copyright (c) 2026 Muhammad Naza Firmansyah. See [LICENSE](LICEN
 
 ---
 
-## Production Case Study
+## Companion Ecosystem
 
-Core guardrails, UU PDP PII vault, caching, rate-limiting, and FinOps patterns battle-tested in production inside an Indonesian live-commerce & digital marketing agency's AI Consultant toolkit:
-- Protects all multi-provider LLM calls with 4-layer bilingual prompt-injection guardrails, Indonesian UU PDP PII redaction (NIK, NPWP, Luhn-validated cards, phone, bank accounts), SQLite + in-memory response caching with polarity/numeric guards, per-user RPM rate limits, monthly USD budget caps, and automatic provider failover.
+- **[`uupdp-mcp-skill`](https://github.com/nazaa-arch/uupdp-mcp-skill)** (`pip install uupdp-mcp-skill`): Versioned, legal-reviewed UU PDP (UU 27/2022) & PP 33/2026 control catalog & MCP server integrated into `GET /v1/compliance/uupdp` (readiness checklist, not a legal determination).
+- **[`multi-model-fallback-router`](https://github.com/nazaa-arch/multi-model-fallback-router)**: Dedicated multi-provider failover chain, circuit breaker, EWMA latency routing, and USD budget-cap enforcement to pair with Sentinel when you need multi-upstream automatic failover and hard budget caps.

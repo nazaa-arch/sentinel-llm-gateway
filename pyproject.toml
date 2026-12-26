@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sentinel-llm-gateway"
-version = "1.4.0"
+version = "1.5.0"
 description = "OpenAI-compatible AI Guardrails, Indonesian/Global PII Redaction, UU PDP Compliance, Semantic Cache, and Observability Proxy."
 readme = "README.md"
 license = { text = "MIT" }

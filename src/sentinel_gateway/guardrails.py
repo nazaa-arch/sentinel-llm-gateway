@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 import threading
 import unicodedata
@@ -507,7 +508,9 @@ class GuardrailsEngine:
         policy_mode: PolicyMode = "block",
     ) -> GuardEvaluation:
         """Run multi-layer inspection and return risk scores and policy action."""
-        cache_key = (text, policy_mode)
+        # Hash prompt text as LRU key so raw PII is never retained in RAM
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        cache_key = (text_hash, policy_mode)
         if self._eval_cache_size > 0 and len(text) <= 8192:
             with self._cache_lock:
                 cached = self._eval_cache.get(cache_key)

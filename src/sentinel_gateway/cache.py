@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -389,8 +390,13 @@ _POLARITY_AXES: dict[str, str] = {
 }
 
 
-def extract_semantic_guard_fingerprint(text: str) -> tuple[frozenset[str], tuple[str, ...]]:
-    """Extract polarity/negation tags and normalized numeric literals to block false hits."""
+def extract_semantic_guard_fingerprint(
+    text: str,
+) -> tuple[frozenset[str], tuple[str, ...], tuple[str, ...]]:
+    """Extract polarity/negation tags, numeric literals, and PII placeholder types."""
+    placeholders = tuple(
+        sorted(m.group(1).upper() for m in re.finditer(r"<([A-Z_]+)_\d+>", text))
+    )
     cleaned = _PLACEHOLDER_STRIP_RE.sub(" ", text).lower()
 
     nums: list[str] = []
@@ -409,7 +415,7 @@ def extract_semantic_guard_fingerprint(text: str) -> tuple[frozenset[str], tuple
         if axis_tag is not None:
             polarity_tags.add(axis_tag)
 
-    return frozenset(polarity_tags), numeric_fp
+    return frozenset(polarity_tags), numeric_fp, placeholders
 
 
 def normalize_for_exact_hash(text: str) -> str:
@@ -539,6 +545,7 @@ class _HotCacheEntry:
     vector: np.ndarray
     polarity_fp: frozenset[str]
     numeric_fp: tuple[str, ...]
+    placeholder_fp: tuple[str, ...] = ()
 
 
 class _ScopeVectorIndex:
@@ -579,15 +586,17 @@ class SemanticCache:
         default_threshold: float = 0.86,
         ttl_seconds: int = 3600,
         max_entries: int = 2000,
+        max_scopes: int = 256,
     ) -> None:
         self.db_path = Path(db_path)
         self.default_threshold = default_threshold
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries
+        self.max_scopes = max_scopes
         self.vectorizer = PromptVectorizer()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
-        self._scopes: dict[str, _ScopeVectorIndex] = {}
+        self._scopes: OrderedDict[str, _ScopeVectorIndex] = OrderedDict()
         self._pending_hits: dict[int, int] = {}
 
     def _ensure_connected(self) -> sqlite3.Connection:
@@ -647,9 +656,16 @@ class SemanticCache:
         system_prompt: str,
         tenant_scope: str = "default",
         history_hash: str = "",
+        provider: str = "",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        pii_signature: str = "",
     ) -> str:
+        temp_part = "" if temperature is None else f"{temperature:.3f}"
+        max_tok_part = "" if max_tokens is None else str(max_tokens)
         raw = (
-            f"{model}::{tenant_scope}::{history_hash}::"
+            f"{provider}::{model}::{tenant_scope}::{history_hash}::"
+            f"{temp_part}::{max_tok_part}::{pii_signature}::"
             f"{normalize_for_exact_hash(system_prompt)}"
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -664,6 +680,7 @@ class SemanticCache:
     ) -> _ScopeVectorIndex:
         idx = self._scopes.get(scope_key)
         if idx is not None:
+            self._scopes.move_to_end(scope_key)
             idx.prune_expired(now)
             return idx
 
@@ -682,7 +699,9 @@ class SemanticCache:
         for r in rows:
             vec = np.frombuffer(r[5], dtype=np.float32)
             if vec.shape == (self.vectorizer.dim,):
-                polarity_fp, numeric_fp = extract_semantic_guard_fingerprint(str(r[9]))
+                polarity_fp, numeric_fp, placeholder_fp = extract_semantic_guard_fingerprint(
+                    str(r[9])
+                )
                 idx.entries.append(
                     _HotCacheEntry(
                         entry_id=int(r[0]),
@@ -696,10 +715,13 @@ class SemanticCache:
                         vector=vec.copy(),
                         polarity_fp=polarity_fp,
                         numeric_fp=numeric_fp,
+                        placeholder_fp=placeholder_fp,
                     )
                 )
         idx.rebuild_arrays()
         self._scopes[scope_key] = idx
+        while len(self._scopes) > self.max_scopes:
+            self._scopes.popitem(last=False)
         return idx
 
     def _flush_pending_hits_locked(self, conn: sqlite3.Connection) -> None:
@@ -727,6 +749,10 @@ class SemanticCache:
         *,
         tenant_scope: str = "default",
         history_hash: str = "",
+        provider_scope: str = "",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        pii_signature: str = "",
     ) -> CacheLookupResult | None:
         """Check in-memory O(1) exact-hash fast path first, then guarded BLAS cosine lookup."""
         active_threshold = threshold if threshold is not None else self.default_threshold
@@ -735,6 +761,10 @@ class SemanticCache:
             system_prompt,
             tenant_scope=tenant_scope,
             history_hash=history_hash,
+            provider=provider_scope,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            pii_signature=pii_signature,
         )
         exact_hash = self._make_exact_hash(scope_key, prompt)
         now = time.time()
@@ -759,14 +789,14 @@ class SemanticCache:
                     completion_tokens_est=exact_entry.completion_tokens_est,
                 )
 
-            # 2. Contiguous float32 BLAS SGEMV cosine similarity lookup with polarity/numeric guard
+            # 2. Contiguous float32 BLAS SGEMV cosine similarity with polarity/numeric/PII guard
             query_vec = self.vectorizer.encode(prompt)
             similarities = scope_idx.matrix @ query_vec
             candidate_indices = np.flatnonzero(similarities >= active_threshold)
             if candidate_indices.size == 0:
                 return None
 
-            q_polarity, q_numeric = extract_semantic_guard_fingerprint(prompt)
+            q_polarity, q_numeric, q_placeholders = extract_semantic_guard_fingerprint(prompt)
             if candidate_indices.size > 1:
                 order = np.argsort(similarities[candidate_indices])[::-1]
                 candidate_indices = candidate_indices[order]
@@ -774,7 +804,11 @@ class SemanticCache:
             for idx_val in candidate_indices:
                 cand_idx = int(idx_val)
                 cand_entry = scope_idx.entries[cand_idx]
-                if cand_entry.numeric_fp != q_numeric or cand_entry.polarity_fp != q_polarity:
+                if (
+                    cand_entry.numeric_fp != q_numeric
+                    or cand_entry.polarity_fp != q_polarity
+                    or cand_entry.placeholder_fp != q_placeholders
+                ):
                     continue
                 best_sim = float(np.clip(similarities[cand_idx], -1.0, 1.0))
                 self._record_hit_locked(conn, cand_entry.entry_id)
@@ -802,6 +836,10 @@ class SemanticCache:
         *,
         tenant_scope: str = "default",
         history_hash: str = "",
+        provider_scope: str = "",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        pii_signature: str = "",
     ) -> None:
         """Persist a redacted prompt/response pair to SQLite and update the hot RAM index."""
         ttl = ttl_seconds if ttl_seconds is not None else self.ttl_seconds
@@ -812,11 +850,15 @@ class SemanticCache:
             system_prompt,
             tenant_scope=tenant_scope,
             history_hash=history_hash,
+            provider=provider_scope,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            pii_signature=pii_signature,
         )
         exact_hash = self._make_exact_hash(scope_key, prompt)
         vec = self.vectorizer.encode(prompt)
         embedding = vec.tobytes()
-        polarity_fp, numeric_fp = extract_semantic_guard_fingerprint(prompt)
+        polarity_fp, numeric_fp, placeholder_fp = extract_semantic_guard_fingerprint(prompt)
 
         with self._lock:
             conn = self._ensure_connected()
@@ -890,9 +932,20 @@ class SemanticCache:
                         vector=vec,
                         polarity_fp=polarity_fp,
                         numeric_fp=numeric_fp,
+                        placeholder_fp=placeholder_fp,
                     )
                 )
                 scope_idx.rebuild_arrays()
+
+    def ping(self) -> bool:
+        """Verify SQLite connectivity for readiness checks."""
+        try:
+            with self._lock:
+                conn = self._ensure_connected()
+                conn.execute("SELECT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
 
     def count(self) -> int:
         """Return count of active non-expired cache entries."""

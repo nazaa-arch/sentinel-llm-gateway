@@ -332,6 +332,16 @@ def main() -> None:
     print(format_markdown_summary(report))
     print(f"\nSaved detailed JSON report to: {REPORT_PATH}")
 
+    # Enforce in-distribution regression release gates (F1 >= 0.99 across all curated suites)
+    min_f1 = 0.99
+    failures: list[str] = []
+    for key in ("pii_benchmark", "injection_benchmark", "cache_benchmark"):
+        f1 = float(report[key]["f1"])
+        if f1 < min_f1:
+            failures.append(f"{key}.f1={f1:.4f} < {min_f1:.2f}")
+    if failures:
+        raise SystemExit("Evaluation release gate failed: " + "; ".join(failures))
+
 
 if __name__ == "__main__":
     main()

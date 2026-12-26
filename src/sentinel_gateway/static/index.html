@@ -400,6 +400,8 @@
         </div>
       </div>
       <div class="header-meta">
+        <input id="ui-api-key" type="password" placeholder="API Key (in-memory)" autocomplete="off" style="background:var(--bg-input);border:1px solid var(--border);color:var(--text);padding:5px 10px;border-radius:8px;font-size:12px;width:155px;" />
+        <input id="ui-admin-key" type="password" placeholder="Admin Key (optional)" autocomplete="off" style="background:var(--bg-input);border:1px solid var(--border);color:var(--text);padding:5px 10px;border-radius:8px;font-size:12px;width:145px;" />
         <span class="pill"><span class="dot"></span> <span id="health-status">Connecting...</span></span>
         <span class="pill">Cache: <strong id="health-cache">0</strong> entries</span>
         <span class="pill"><a id="health-uupdp" href="/v1/compliance/uupdp" target="_blank" rel="noopener" title="Powered by nazaa-arch/uupdp-mcp-skill on PyPI">UU PDP Catalog &nearr;</a></span>
@@ -450,7 +452,8 @@
             <div class="select-wrap">
               Provider:
               <select id="opt-provider">
-                <option value="local-demo" selected>local-demo</option>
+                <option value="" selected>Server Default</option>
+                <option value="local-demo">local-demo</option>
                 <option value="ollama">ollama</option>
                 <option value="gemini">gemini</option>
                 <option value="openai">openai</option>
@@ -710,6 +713,15 @@
       }
     }
 
+    function authHeaders(extra = {}) {
+      const headers = { ...extra };
+      const apiKey = (document.getElementById("ui-api-key")?.value || "").trim();
+      const adminKey = (document.getElementById("ui-admin-key")?.value || "").trim();
+      if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+      if (adminKey) headers["X-Admin-Key"] = adminKey;
+      return headers;
+    }
+
     // Chat Playground submit
     document.getElementById("btn-send-chat").addEventListener("click", async () => {
       const text = document.getElementById("chat-input").value.trim();
@@ -719,15 +731,20 @@
       btn.disabled = true;
       btn.textContent = "Processing...";
 
+      const selectedProvider = document.getElementById("opt-provider").value;
+      const sentinelOpts = {
+        redact_pii: document.getElementById("opt-redact").checked,
+        restore_pii: document.getElementById("opt-restore").checked,
+        use_cache: document.getElementById("opt-cache").checked,
+        policy_mode: document.getElementById("opt-policy").value,
+      };
+      if (selectedProvider) {
+        sentinelOpts.provider = selectedProvider;
+      }
+
       const payload = {
         messages: [{ role: "user", content: text }],
-        sentinel_options: {
-          redact_pii: document.getElementById("opt-redact").checked,
-          restore_pii: document.getElementById("opt-restore").checked,
-          use_cache: document.getElementById("opt-cache").checked,
-          policy_mode: document.getElementById("opt-policy").value,
-          provider: document.getElementById("opt-provider").value,
-        },
+        sentinel_options: sentinelOpts,
       };
 
       const respBox = document.getElementById("chat-response");
@@ -736,7 +753,7 @@
       try {
         const res = await fetch("/v1/chat/completions", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(payload),
         });
         const data = await res.json();
@@ -799,7 +816,7 @@
       try {
         const res = await fetch("/v1/guard/inspect", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             text,
             policy_mode: document.getElementById("inspect-policy").value,
@@ -858,8 +875,10 @@
       const action = document.getElementById("audit-filter").value;
       try {
         const [mRes, aRes] = await Promise.all([
-          fetch("/v1/metrics"),
-          fetch(`/v1/audit?limit=50${action ? `&action=${encodeURIComponent(action)}` : ""}`),
+          fetch("/v1/metrics", { headers: authHeaders() }),
+          fetch(`/v1/audit?limit=50${action ? `&action=${encodeURIComponent(action)}` : ""}`, {
+            headers: authHeaders(),
+          }),
         ]);
         if (!mRes.ok || !aRes.ok) {
           return;
@@ -904,7 +923,7 @@
     document.getElementById("audit-filter").addEventListener("change", refreshTelemetry);
     document.getElementById("btn-clear-cache").addEventListener("click", async () => {
       try {
-        await fetch("/v1/cache", { method: "DELETE" });
+        await fetch("/v1/cache", { method: "DELETE", headers: authHeaders() });
         refreshTelemetry();
       } catch {
         // Ignore transient network errors

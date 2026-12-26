@@ -206,8 +206,9 @@ class UUPDPAssessRequest(BaseModel):
 
 
 class UUPDPComplianceResponse(BaseModel):
-    """UU PDP (UU No. 27/2022) & PP 33/2026 posture powered by ``uupdp-mcp-skill``."""
+    """UU PDP (UU No. 27/2022) & PP 33/2026 readiness checklist via ``uupdp-mcp-skill``."""
 
+    readiness_checklist_only: bool = True
     package_installed: bool
     package_name: str
     package_version: str | None = None
@@ -223,10 +224,22 @@ class UUPDPComplianceResponse(BaseModel):
     cross_border_transfer: bool
     pii_redaction_enabled: bool
     api_key_configured: bool
+    observed_technical_evidence: dict[str, Any] = Field(default_factory=dict)
+    organizational_attestation: dict[str, Any] = Field(default_factory=dict)
     system_profile: dict[str, Any]
     applicable_controls: list[dict[str, Any]]
     readiness_audit: dict[str, Any] | None = None
     recommendations: list[str] = Field(default_factory=list)
+
+
+class ReadinessResponse(BaseModel):
+    """Deep readiness probe response checking SQLite store connectivity."""
+
+    status: Literal["ready", "degraded"]
+    cache_db_ok: bool
+    telemetry_db_ok: bool
+    provider: str
+    model: str
 
 
 class CacheClearResponse(BaseModel):

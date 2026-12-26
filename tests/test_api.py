@@ -160,19 +160,26 @@ class TestGatewayAPI:
         assert cleared.json()["cleared_entries"] >= 1
 
     def test_provider_fallback_to_local_demo_when_unconfigured(
-        self, gateway_client: TestClient
+        self, tmp_path: Path
     ) -> None:
-        resp = gateway_client.post(
-            "/v1/chat/completions",
-            json={
-                "messages": [{"role": "user", "content": "Explain UU PDP compliance briefly."}],
-                "sentinel_options": {"provider": "openai", "use_cache": False},
-            },
+        cfg = Settings(
+            db_path=str(tmp_path / "fallback.db"),
+            provider="openai",
+            openai_api_key=None,
+            fallback_to_local_demo=True,
         )
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["sentinel"]["provider"] == "local-demo"
-        assert any("fell back to local-demo" in w for w in data["sentinel"]["warnings"])
+        with TestClient(create_app(cfg, simulated_demo_latency_ms=0.0)) as client:
+            resp = client.post(
+                "/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": "Explain UU PDP compliance briefly."}],
+                    "sentinel_options": {"use_cache": False},
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["sentinel"]["provider"] == "local-demo"
+            assert any("fell back to local-demo" in w for w in data["sentinel"]["warnings"])
 
     def test_rate_limiting_returns_429(self, tmp_path: Path) -> None:
         settings = Settings(
@@ -234,11 +241,25 @@ class TestGatewayAPI:
         assert raw_nik in assembled
         assert "<NIK_1>" not in assembled
 
-        # 2. Second streaming call hits the semantic cache directly
-        r2 = gateway_client.post("/v1/chat/completions", json=payload)
-        assert r2.status_code == 200
-        assert r2.headers["X-Sentinel-Cache"] == "HIT"
-        assert raw_nik in r2.text
+        # 2. Second streaming call with PII bypasses cache by default (cache_pii_prompts=False)
+        r2_pii = gateway_client.post("/v1/chat/completions", json=payload)
+        assert r2_pii.status_code == 200
+        assert r2_pii.headers["X-Sentinel-Cache"] == "MISS"
+
+        # 2b. Non-PII streaming call populates and replays from semantic cache
+        clean_payload = {
+            "messages": [{"role": "user", "content": "Explain semantic caching briefly."}],
+            "stream": True,
+            "sentinel_options": {"use_cache": True},
+        }
+        r_clean_1 = gateway_client.post("/v1/chat/completions", json=clean_payload)
+        assert r_clean_1.status_code == 200
+        assert r_clean_1.headers["X-Sentinel-Cache"] == "MISS"
+
+        r_clean_2 = gateway_client.post("/v1/chat/completions", json=clean_payload)
+        assert r_clean_2.status_code == 200
+        assert r_clean_2.headers["X-Sentinel-Cache"] == "HIT"
+        assert "data: [DONE]" in r_clean_2.text
 
         # 3. Adversarial stream request is still blocked with HTTP 403 before streaming
         blocked = gateway_client.post(
@@ -291,18 +312,25 @@ class TestGatewayAPI:
         assert gateway_client.get("/health").json()["cache_entries"] == 0
 
     def test_fallback_response_does_not_poison_semantic_cache(
-        self, gateway_client: TestClient
+        self, tmp_path: Path
     ) -> None:
-        resp = gateway_client.post(
-            "/v1/chat/completions",
-            json={
-                "messages": [{"role": "user", "content": "Explain UU PDP compliance briefly."}],
-                "sentinel_options": {"provider": "openai", "use_cache": True},
-            },
+        cfg = Settings(
+            db_path=str(tmp_path / "fallback_nopoison.db"),
+            provider="openai",
+            openai_api_key=None,
+            fallback_to_local_demo=True,
         )
-        assert resp.status_code == 200
-        assert resp.json()["sentinel"]["provider"] == "local-demo"
-        assert gateway_client.get("/health").json()["cache_entries"] == 0
+        with TestClient(create_app(cfg, simulated_demo_latency_ms=0.0)) as client:
+            resp = client.post(
+                "/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": "Explain UU PDP compliance briefly."}],
+                    "sentinel_options": {"use_cache": True},
+                },
+            )
+            assert resp.status_code == 200
+            assert resp.json()["sentinel"]["provider"] == "local-demo"
+            assert client.get("/health").json()["cache_entries"] == 0
 
     def test_invalid_audit_action_filter_returns_422(self, gateway_client: TestClient) -> None:
         resp = gateway_client.get("/v1/audit?action=invalid_mode")
@@ -365,8 +393,9 @@ class TestGatewayAPI:
         models_data = models_resp.json()
         assert models_data["object"] == "list"
         model_ids = {m["id"] for m in models_data["data"]}
+        # Only configured/callable models are advertised (local-demo by default)
         assert "sentinel-demo-v1" in model_ids
-        assert "gemini-2.5-flash" in model_ids
+        assert "gemini-2.5-flash" not in model_ids
 
         prom_resp = gateway_client.get("/metrics")
         assert prom_resp.status_code == 200
@@ -411,61 +440,63 @@ class TestGatewayAPI:
             assert ok_header.status_code == 200
 
     def test_cross_user_cache_isolation_and_explicit_shared_scope(
-        self, gateway_client: TestClient
+        self, tmp_path: Path
     ) -> None:
-        prompt = "What is semantic caching and how does it reduce LLM latency and costs?"
-        # User A warms private cache
-        r_a = gateway_client.post(
-            "/v1/chat/completions",
-            json={"user": "alice", "messages": [{"role": "user", "content": prompt}]},
-        )
-        assert r_a.status_code == 200
-        assert r_a.headers["X-Sentinel-Cache"] == "MISS"
+        cfg = Settings(db_path=str(tmp_path / "shared_scope.db"), allow_shared_cache=True)
+        with TestClient(create_app(cfg, simulated_demo_latency_ms=0.0)) as gateway_client:
+            prompt = "What is semantic caching and how does it reduce LLM latency and costs?"
+            # User A warms private cache
+            r_a = gateway_client.post(
+                "/v1/chat/completions",
+                json={"user": "alice", "messages": [{"role": "user", "content": prompt}]},
+            )
+            assert r_a.status_code == 200
+            assert r_a.headers["X-Sentinel-Cache"] == "MISS"
 
-        # User B must NEVER hit User A's private cache
-        r_b = gateway_client.post(
-            "/v1/chat/completions",
-            json={"user": "bob", "messages": [{"role": "user", "content": prompt}]},
-        )
-        assert r_b.status_code == 200
-        assert r_b.headers["X-Sentinel-Cache"] == "MISS"
+            # User B must NEVER hit User A's private cache
+            r_b = gateway_client.post(
+                "/v1/chat/completions",
+                json={"user": "bob", "messages": [{"role": "user", "content": prompt}]},
+            )
+            assert r_b.status_code == 200
+            assert r_b.headers["X-Sentinel-Cache"] == "MISS"
 
-        # Multi-turn with different prior assistant history must not collide for User A
-        r_a_turn2 = gateway_client.post(
-            "/v1/chat/completions",
-            json={
-                "user": "alice",
-                "messages": [
-                    {"role": "assistant", "content": "Prior assistant reply A"},
-                    {"role": "user", "content": prompt},
-                ],
-            },
-        )
-        assert r_a_turn2.status_code == 200
-        assert r_a_turn2.headers["X-Sentinel-Cache"] == "MISS"
+            # Multi-turn with different prior assistant history must not collide for User A
+            r_a_turn2 = gateway_client.post(
+                "/v1/chat/completions",
+                json={
+                    "user": "alice",
+                    "messages": [
+                        {"role": "assistant", "content": "Prior assistant reply A"},
+                        {"role": "user", "content": prompt},
+                    ],
+                },
+            )
+            assert r_a_turn2.status_code == 200
+            assert r_a_turn2.headers["X-Sentinel-Cache"] == "MISS"
 
-        # Explicit opt-in cache_scope="shared" allows cross-user FAQ cache hit
-        r_shared_1 = gateway_client.post(
-            "/v1/chat/completions",
-            json={
-                "user": "alice",
-                "messages": [{"role": "user", "content": prompt}],
-                "sentinel_options": {"cache_scope": "shared"},
-            },
-        )
-        assert r_shared_1.status_code == 200
-        assert r_shared_1.headers["X-Sentinel-Cache"] == "MISS"
+            # Explicit opt-in cache_scope="shared" allows cross-user FAQ cache hit
+            r_shared_1 = gateway_client.post(
+                "/v1/chat/completions",
+                json={
+                    "user": "alice",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "sentinel_options": {"cache_scope": "shared"},
+                },
+            )
+            assert r_shared_1.status_code == 200
+            assert r_shared_1.headers["X-Sentinel-Cache"] == "MISS"
 
-        r_shared_2 = gateway_client.post(
-            "/v1/chat/completions",
-            json={
-                "user": "bob",
-                "messages": [{"role": "user", "content": prompt}],
-                "sentinel_options": {"cache_scope": "shared"},
-            },
-        )
-        assert r_shared_2.status_code == 200
-        assert r_shared_2.headers["X-Sentinel-Cache"] == "HIT"
+            r_shared_2 = gateway_client.post(
+                "/v1/chat/completions",
+                json={
+                    "user": "bob",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "sentinel_options": {"cache_scope": "shared"},
+                },
+            )
+            assert r_shared_2.status_code == 200
+            assert r_shared_2.headers["X-Sentinel-Cache"] == "HIT"
 
     def test_pii_redacted_across_system_and_assistant_roles(self, tmp_path: Path) -> None:
         settings = Settings(db_path=str(tmp_path / "roles_pii.db"))

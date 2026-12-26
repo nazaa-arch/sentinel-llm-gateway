@@ -53,6 +53,7 @@ def evaluate_cross_user_cache_isolation() -> dict[str, Any]:
             db_path=str(Path(tmpdir) / "ood_iso.db"),
             api_key="tenant-key-1",
             admin_api_key="tenant-key-2",
+            allow_shared_cache=True,
         )
         app = create_app(settings=settings, simulated_demo_latency_ms=0.0)
         with TestClient(app) as client:

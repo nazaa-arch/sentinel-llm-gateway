@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 ProviderName = Literal["local-demo", "ollama", "gemini", "openai"]
 PolicyMode = Literal["block", "redact", "warn", "allow"]
+DataResidency = Literal["auto", "domestic", "cross_border"]
 
 
 def _parse_dotenv_file(env_path: Path) -> dict[str, str]:
@@ -53,20 +54,25 @@ class Settings(BaseModel):
     openai_model: str = "gpt-4o-mini"
     provider_timeout_seconds: float = Field(default=30.0, gt=0.1)
     fallback_to_local_demo: bool = True
+    data_residency: DataResidency = "auto"
 
-    # Guardrails & PII policy
+    # Guardrails & PII policy (server values act as hard security ceilings for non-admin clients)
     policy_mode: PolicyMode = "block"
     injection_block_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
     injection_warn_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     toxicity_block_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
     enable_pii_redaction: bool = True
     restore_pii_by_default: bool = False
+    allow_client_policy_downgrade: bool = False
+    allow_client_provider_override: bool = False
 
     # Semantic cache
     enable_semantic_cache: bool = True
     cache_similarity_threshold: float = Field(default=0.86, ge=0.5, le=1.0)
     cache_ttl_seconds: int = Field(default=3600, ge=1)
     cache_max_entries: int = Field(default=2000, ge=10)
+    allow_shared_cache: bool = False
+    cache_pii_prompts: bool = False
 
     # Persistence, auth, CORS & rate limiting
     db_path: str = "data/sentinel_gateway.db"

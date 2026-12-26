@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import re
+import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -52,6 +53,7 @@ from sentinel_gateway.schemas import (
     ModelInfo,
     ModelListResponse,
     PIIEntityOut,
+    ReadinessResponse,
     SentinelMetadata,
     UsageStats,
     UUPDPAssessRequest,
@@ -60,7 +62,18 @@ from sentinel_gateway.schemas import (
 from sentinel_gateway.telemetry import SlidingWindowRateLimiter, TelemetryStore
 
 _STATIC_DIR = Path(__file__).parent / "static"
-_MD_IMAGE_EXFIL_RE = re.compile(r"!\[[^\]]*\]\(https?://[^\s)]+\)")
+_MD_IMAGE_INLINE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
+_MD_IMAGE_REF_USE_RE = re.compile(r"!\[[^\]]*\]\[[^\]]*\]")
+_MD_REF_DEF_URL_RE = re.compile(
+    r"(?im)^\s*\[[^\]]+\]:\s*(?:<[^>]+>|(?:https?:)?//\S+|data:\S+).*$"
+)
+_HTML_IMG_RE = re.compile(r"(?is)<img\b[^>]*>")
+_POLICY_STRICTNESS: dict[PolicyMode, int] = {
+    "allow": 0,
+    "warn": 1,
+    "redact": 2,
+    "block": 3,
+}
 logger = logging.getLogger(__name__)
 
 
@@ -70,6 +83,15 @@ def _extract_request_api_key(request: Request) -> str:
     if auth_header.lower().startswith("bearer "):
         return auth_header[7:].strip()
     return request.headers.get("x-api-key", "").strip()
+
+
+def _is_admin_request(request: Request, cfg: Settings) -> bool:
+    """Return True when the caller authenticated with the configured admin API key."""
+    if not cfg.admin_api_key:
+        return False
+    admin_hdr = request.headers.get("x-admin-key", "").strip()
+    token = admin_hdr or _extract_request_api_key(request)
+    return bool(token) and hmac.compare_digest(token, cfg.admin_api_key)
 
 
 def _resolve_client_identity(request: Request) -> str:
@@ -82,6 +104,14 @@ def _resolve_client_identity(request: Request) -> str:
     return f"ip:{host}"
 
 
+def _compute_pii_signature(vault: PIIVault, hmac_secret: bytes) -> str:
+    """Compute a server-side HMAC signature over vault entity types and values."""
+    if len(vault) == 0:
+        return ""
+    items = sorted(f"{ph}={val}" for ph, val in vault._placeholder_to_value.items())
+    return hmac.new(hmac_secret, "|".join(items).encode("utf-8"), hashlib.sha256).hexdigest()[:20]
+
+
 def _apply_output_guardrails(
     text: str,
     *,
@@ -89,22 +119,31 @@ def _apply_output_guardrails(
     redact_pii: bool,
     vault: PIIVault,
     warnings: list[str],
+    strip_all_pii_for_cache: bool = False,
 ) -> str:
-    """Block Markdown image exfiltration URLs and redact newly leaked PII in model output."""
+    """Block Markdown/HTML image exfiltration and redact raw PII in model output."""
     if not text:
         return text
 
-    if "![" in text and "http" in text:
-        cleaned_md, md_hits = _MD_IMAGE_EXFIL_RE.subn("[BLOCKED_MARKDOWN_IMAGE]", text)
-        if md_hits > 0:
-            text = cleaned_md
-            warnings.append(
-                f"Blocked {md_hits} external Markdown image URL(s) in upstream model output."
-            )
+    img_blocks = 0
+    if "![" in text:
+        text, n1 = _MD_IMAGE_INLINE_RE.subn("[BLOCKED_MARKDOWN_IMAGE]", text)
+        text, n2 = _MD_IMAGE_REF_USE_RE.subn("[BLOCKED_MARKDOWN_IMAGE]", text)
+        img_blocks += n1 + n2
+    if "]:" in text:
+        text, n3 = _MD_REF_DEF_URL_RE.subn("[BLOCKED_IMAGE_REFERENCE]", text)
+        img_blocks += n3
+    if "<img" in text.lower():
+        text, n4 = _HTML_IMG_RE.subn("[BLOCKED_HTML_IMAGE]", text)
+        img_blocks += n4
+    if img_blocks > 0:
+        warnings.append(
+            f"Blocked {img_blocks} external image/exfiltration directive(s) in model output."
+        )
 
-    if redact_pii:
+    if redact_pii or strip_all_pii_for_cache:
         out_pii = redactor.redact(text)
-        caller_raw = vault.raw_values()
+        caller_raw = set() if strip_all_pii_for_cache else vault.raw_values()
         leaked = [e for e in out_pii.entities if e.value not in caller_raw]
         if leaked:
             parts: list[str] = []
@@ -116,7 +155,7 @@ def _apply_output_guardrails(
             parts.append(text[cursor:])
             text = "".join(parts)
             warnings.append(
-                f"Redacted {len(leaked)} newly introduced PII entit(ies) in upstream model output."
+                f"Redacted {len(leaked)} raw PII entit(ies) in upstream model output."
             )
 
     return text
@@ -215,6 +254,7 @@ def create_app(
     telemetry = TelemetryStore(db_path=cfg.db_path)
     router = ProviderRouter(cfg, simulated_demo_latency_ms=simulated_demo_latency_ms)
     rate_limiter = SlidingWindowRateLimiter(max_requests_per_minute=cfg.rate_limit_rpm)
+    pii_hmac_secret = (cfg.api_key or secrets.token_hex(32)).encode("utf-8")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -418,6 +458,21 @@ def create_app(
             uupdp_catalog_version=cat_ver,
         )
 
+    @app.get("/ready", response_model=ReadinessResponse, tags=["System"])
+    async def readiness() -> Response:
+        provider, model = router.resolve_provider_and_model()
+        cache_ok = cache.ping()
+        telemetry_ok = telemetry.ping()
+        is_ready = cache_ok and telemetry_ok
+        body = ReadinessResponse(
+            status="ready" if is_ready else "degraded",
+            cache_db_ok=cache_ok,
+            telemetry_db_ok=telemetry_ok,
+            provider=provider,
+            model=model,
+        )
+        return JSONResponse(status_code=200 if is_ready else 503, content=body.model_dump())
+
     @app.get("/v1/models", response_model=ModelListResponse, tags=["OpenAI-Compatible Gateway"])
     async def list_models() -> ModelListResponse:
         items = [ModelInfo(**m) for m in router.list_available_models()]
@@ -458,8 +513,28 @@ def create_app(
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
+    def _check_rate_limit(request: Request) -> JSONResponse | None:
+        cid = _resolve_client_identity(request)
+        if not rate_limiter.allow(cid):
+            retry_after = rate_limiter.retry_after_seconds(cid)
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+                content={
+                    "error": {
+                        "message": f"Rate limit exceeded ({cfg.rate_limit_rpm} requests/minute).",
+                        "type": "rate_limit_exceeded",
+                        "code": "rate_limit_exceeded",
+                    }
+                },
+            )
+        return None
+
     @app.post("/v1/guard/inspect", response_model=GuardInspectResponse, tags=["Guardrails"])
-    async def inspect_guard(payload: GuardInspectRequest) -> GuardInspectResponse:
+    async def inspect_guard(payload: GuardInspectRequest, request: Request) -> Response:
+        limited = _check_rate_limit(request)
+        if limited is not None:
+            return limited
         started = time.perf_counter()
         policy: PolicyMode = payload.policy_mode or cfg.policy_mode
 
@@ -474,7 +549,12 @@ def create_app(
 
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         active_prov, _ = router.resolve_provider_and_model()
-        cross_border = is_cross_border_provider(active_prov, cfg.ollama_base_url)
+        cross_border = is_cross_border_provider(
+            active_prov,
+            cfg.ollama_base_url,
+            openai_base_url=cfg.openai_base_url,
+            data_residency=cfg.data_residency,
+        )
         uupdp_controls = derive_applicable_control_ids(
             [e.entity_type for e in pii_result.entities],
             cross_border=cross_border,
@@ -499,6 +579,7 @@ def create_app(
         tags=["UU PDP Compliance"],
     )
     async def get_uupdp_compliance(
+        request: Request,
         q: str | None = Query(
             default=None,
             max_length=120,
@@ -509,7 +590,10 @@ def create_app(
             pattern="^(pengendali|prosesor)$",
             description="Controller ('pengendali') or processor ('prosesor') role.",
         ),
-    ) -> UUPDPComplianceResponse:
+    ) -> Response:
+        limited = _check_rate_limit(request)
+        if limited is not None:
+            return limited
         active_prov, _ = router.resolve_provider_and_model()
         report = assess_uupdp_posture(
             cfg,
@@ -526,7 +610,11 @@ def create_app(
     )
     async def assess_uupdp_compliance(
         payload: UUPDPAssessRequest,
-    ) -> UUPDPComplianceResponse:
+        request: Request,
+    ) -> Response:
+        limited = _check_rate_limit(request)
+        if limited is not None:
+            return limited
         active_prov, _ = router.resolve_provider_and_model()
         report = assess_uupdp_posture(
             cfg,
@@ -562,30 +650,48 @@ def create_app(
         started = time.perf_counter()
 
         # 1. Per-client sliding-window rate limiting (never keyed on untrusted payload.user)
+        limited = _check_rate_limit(request)
+        if limited is not None:
+            return limited
         client_id = _resolve_client_identity(request)
-        if not rate_limiter.allow(client_id):
-            retry_after = rate_limiter.retry_after_seconds(client_id)
-            return JSONResponse(
-                status_code=429,
-                headers={"Retry-After": str(retry_after)},
-                content={
-                    "error": {
-                        "message": f"Rate limit exceeded ({cfg.rate_limit_rpm} requests/minute).",
-                        "type": "rate_limit_exceeded",
-                        "code": "rate_limit_exceeded",
-                    }
-                },
-            )
+        is_admin = _is_admin_request(request, cfg)
+        policy_warnings: list[str] = []
 
         opts = payload.sentinel_options
-        policy_mode: PolicyMode = (
+        requested_policy: PolicyMode = (
             opts.policy_mode if (opts and opts.policy_mode) else cfg.policy_mode
         )
-        redact_pii = (
+        if (
+            not is_admin
+            and not cfg.allow_client_policy_downgrade
+            and _POLICY_STRICTNESS[requested_policy] < _POLICY_STRICTNESS[cfg.policy_mode]
+        ):
+            policy_mode: PolicyMode = cfg.policy_mode
+            policy_warnings.append(
+                f"Client policy downgrade '{requested_policy}' clamped to server ceiling "
+                f"'{cfg.policy_mode}'."
+            )
+        else:
+            policy_mode = requested_policy
+
+        requested_redact = (
             opts.redact_pii
             if (opts and opts.redact_pii is not None)
             else cfg.enable_pii_redaction
         )
+        if (
+            not is_admin
+            and not cfg.allow_client_policy_downgrade
+            and cfg.enable_pii_redaction
+            and not requested_redact
+        ):
+            redact_pii = True
+            policy_warnings.append(
+                "Client request to disable PII redaction ignored by server policy ceiling."
+            )
+        else:
+            redact_pii = requested_redact
+
         restore_pii = (
             opts.restore_pii
             if (opts and opts.restore_pii is not None)
@@ -596,13 +702,39 @@ def create_app(
             if (opts and opts.use_cache is not None)
             else cfg.enable_semantic_cache
         )
-        cache_scope = opts.cache_scope if (opts and opts.cache_scope) else "private"
-        cache_threshold = (
+        requested_scope = opts.cache_scope if (opts and opts.cache_scope) else "private"
+        if requested_scope == "shared" and not (is_admin or cfg.allow_shared_cache):
+            cache_scope = "private"
+            policy_warnings.append(
+                "Shared cache scope requires server allow_shared_cache=true or admin auth."
+            )
+        else:
+            cache_scope = requested_scope
+
+        requested_threshold = (
             opts.cache_threshold
             if (opts and opts.cache_threshold is not None)
             else cfg.cache_similarity_threshold
         )
-        req_provider = opts.provider if opts else None
+        if not is_admin and requested_threshold < cfg.cache_similarity_threshold:
+            cache_threshold = cfg.cache_similarity_threshold
+            policy_warnings.append(
+                f"Client cache_threshold {requested_threshold} clamped to server minimum "
+                f"{cfg.cache_similarity_threshold}."
+            )
+        else:
+            cache_threshold = requested_threshold
+
+        requested_provider = opts.provider if opts else None
+        if requested_provider is not None and not (is_admin or cfg.allow_client_provider_override):
+            req_provider = None
+            if requested_provider != cfg.provider:
+                policy_warnings.append(
+                    f"Client provider override '{requested_provider}' ignored by server policy."
+                )
+        else:
+            req_provider = requested_provider
+
         resolved_provider, resolved_model = router.resolve_provider_and_model(
             req_provider, payload.model
         )
@@ -695,7 +827,7 @@ def create_app(
                 },
             )
 
-        # 5. Tenant- & history-isolated semantic cache lookup (keyed ONLY on redacted prompt)
+        # 5. Tenant-, parameter-, & history-isolated semantic cache lookup
         cache_key_prompt = (
             "\n".join(redacted_user_parts) if redacted_user_parts else redacted_prompt_preview
         )
@@ -714,9 +846,15 @@ def create_app(
             if prior_assistant_parts
             else ""
         )
+        pii_signature = _compute_pii_signature(vault, pii_hmac_secret)
 
-        can_use_cache = use_cache and (redact_pii or not all_pii_entities)
-        warnings = list(guard_eval.warnings)
+        # By default, prompts containing PII bypass the semantic cache unless explicitly enabled
+        can_use_cache = (
+            use_cache
+            and (redact_pii or not all_pii_entities)
+            and (cfg.cache_pii_prompts or not all_pii_entities)
+        )
+        warnings = list(policy_warnings) + list(guard_eval.warnings)
 
         cached = (
             cache.lookup(
@@ -726,6 +864,10 @@ def create_app(
                 threshold=cache_threshold,
                 tenant_scope=tenant_scope,
                 history_hash=history_hash,
+                provider_scope=resolved_provider,
+                temperature=payload.temperature,
+                max_tokens=payload.max_tokens,
+                pii_signature=pii_signature,
             )
             if can_use_cache
             else None
@@ -754,7 +896,13 @@ def create_app(
                     yield _format_sse_chunk(
                         completion_id, created_ts, cached.model, role="assistant"
                     )
-                    text_out = cached.response_text
+                    text_out = _apply_output_guardrails(
+                        cached.response_text,
+                        redactor=redactor,
+                        redact_pii=redact_pii,
+                        vault=vault,
+                        warnings=warnings,
+                    )
                     if should_restore:
                         text_out = restorer.push(text_out) + restorer.flush()
                     if text_out:
@@ -840,31 +988,31 @@ def create_app(
                 raw_chunks: list[str] = []
                 yield _format_sse_chunk(completion_id, created_ts, stream_model, role="assistant")
                 try:
+                    # Collect upstream chunks so output guardrails inspect full Markdown/HTML/PII
+                    # boundaries before any byte is emitted or stored in semantic_cache.
                     async for piece in chunk_iter:
                         raw_chunks.append(piece)
-                        out_piece = restorer.push(piece) if should_restore else piece
-                        if out_piece:
-                            yield _format_sse_chunk(
-                                completion_id, created_ts, stream_model, content=out_piece
-                            )
-                    if should_restore:
-                        tail = restorer.flush()
-                        if tail:
-                            yield _format_sse_chunk(
-                                completion_id, created_ts, stream_model, content=tail
-                            )
                 except Exception as exc:
                     logger.warning("Upstream SSE stream interrupted: %s", type(exc).__name__)
-                    if should_restore:
-                        tail = restorer.flush()
-                        if tail:
+                    partial_raw = "".join(raw_chunks)
+                    if partial_raw:
+                        safe_partial = _apply_output_guardrails(
+                            partial_raw,
+                            redactor=redactor,
+                            redact_pii=redact_pii,
+                            vault=vault,
+                            warnings=warnings,
+                        )
+                        if should_restore:
+                            safe_partial = restorer.push(safe_partial) + restorer.flush()
+                        if safe_partial:
                             yield _format_sse_chunk(
-                                completion_id, created_ts, stream_model, content=tail
+                                completion_id, created_ts, stream_model, content=safe_partial
                             )
                     safe_detail = _format_safe_provider_error(exc)
                     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
                     p_tok = estimate_messages_tokens(redacted_messages)
-                    c_tok = estimate_tokens("".join(raw_chunks))
+                    c_tok = estimate_tokens(partial_raw)
                     telemetry.record(
                         provider=stream_prov,
                         model=stream_model,
@@ -891,14 +1039,46 @@ def create_app(
                     yield "data: [DONE]\n\n"
                     return
 
-                full_redacted_reply = "".join(raw_chunks)
-                p_tok = estimate_messages_tokens(redacted_messages)
-                c_tok = estimate_tokens(full_redacted_reply)
+                raw_reply = "".join(raw_chunks)
+                cache_safe_reply = _apply_output_guardrails(
+                    raw_reply,
+                    redactor=redactor,
+                    redact_pii=redact_pii,
+                    vault=vault,
+                    warnings=warnings,
+                    strip_all_pii_for_cache=True,
+                )
+                client_safe_reply = _apply_output_guardrails(
+                    raw_reply,
+                    redactor=redactor,
+                    redact_pii=redact_pii,
+                    vault=vault,
+                    warnings=[],
+                    strip_all_pii_for_cache=False,
+                )
+                if should_restore:
+                    emitted_reply = restorer.push(client_safe_reply) + restorer.flush()
+                else:
+                    emitted_reply = client_safe_reply
 
-                if can_use_cache and not fallback_used and full_redacted_reply:
+                if emitted_reply:
+                    # Emit in bounded SSE chunks to preserve streaming client semantics
+                    step = 64
+                    for idx in range(0, len(emitted_reply), step):
+                        yield _format_sse_chunk(
+                            completion_id,
+                            created_ts,
+                            stream_model,
+                            content=emitted_reply[idx : idx + step],
+                        )
+
+                p_tok = estimate_messages_tokens(redacted_messages)
+                c_tok = estimate_tokens(cache_safe_reply)
+
+                if can_use_cache and not fallback_used and cache_safe_reply:
                     cache.store(
                         prompt=cache_key_prompt,
-                        response_text=full_redacted_reply,
+                        response_text=cache_safe_reply,
                         model=resolved_model,
                         provider=stream_prov,
                         system_prompt=system_prompt,
@@ -906,6 +1086,10 @@ def create_app(
                         completion_tokens_est=c_tok,
                         tenant_scope=tenant_scope,
                         history_hash=history_hash,
+                        provider_scope=resolved_provider,
+                        temperature=payload.temperature,
+                        max_tokens=payload.max_tokens,
+                        pii_signature=pii_signature,
                     )
 
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -995,12 +1179,21 @@ def create_app(
                         }
                     },
                 )
-            assistant_text = _apply_output_guardrails(
+            cache_safe_text = _apply_output_guardrails(
                 provider_result.content,
                 redactor=redactor,
                 redact_pii=redact_pii,
                 vault=vault,
                 warnings=warnings,
+                strip_all_pii_for_cache=True,
+            )
+            assistant_text = _apply_output_guardrails(
+                provider_result.content,
+                redactor=redactor,
+                redact_pii=redact_pii,
+                vault=vault,
+                warnings=[],
+                strip_all_pii_for_cache=False,
             )
             actual_provider = provider_result.provider
             actual_model = provider_result.model
@@ -1013,7 +1206,7 @@ def create_app(
             if can_use_cache and not provider_result.fallback_used and not coalesced:
                 cache.store(
                     prompt=cache_key_prompt,
-                    response_text=assistant_text,
+                    response_text=cache_safe_text,
                     model=resolved_model,
                     provider=actual_provider,
                     system_prompt=system_prompt,
@@ -1021,6 +1214,10 @@ def create_app(
                     completion_tokens_est=completion_tokens,
                     tenant_scope=tenant_scope,
                     history_hash=history_hash,
+                    provider_scope=resolved_provider,
+                    temperature=payload.temperature,
+                    max_tokens=payload.max_tokens,
+                    pii_signature=pii_signature,
                 )
 
         if cache_hit:

@@ -123,23 +123,40 @@ def classify_pii_uupdp(entity_type: str) -> dict[str, str]:
     }
 
 
-def is_cross_border_provider(provider: str, ollama_base_url: str = "") -> bool:
-    """Determine whether the active LLM provider implies cross-border transfer (Pasal 56)."""
+def _is_local_host_url(url: str) -> bool:
+    """Return True only when ``url`` points to loopback, RFC1918 private IP, or local hostname."""
+    host = (urlparse(url).hostname or "").strip().lower()
+    if not host or host == "localhost" or "." not in host:
+        return True
+    if host.endswith((".local", ".lan", ".home.arpa", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def is_cross_border_provider(
+    provider: str,
+    ollama_base_url: str = "",
+    *,
+    openai_base_url: str = "https://api.openai.com/v1",
+    data_residency: str = "auto",
+) -> bool:
+    """Determine cross-border transfer posture from explicit residency config or endpoint host."""
+    if data_residency == "domestic":
+        return False
+    if data_residency == "cross_border":
+        return True
     if provider == "local-demo":
         return False
-    if provider in ("gemini", "openai"):
+    if provider == "gemini":
         return True
+    if provider == "openai":
+        return not _is_local_host_url(openai_base_url)
     if provider == "ollama":
-        host = (urlparse(ollama_base_url).hostname or "").strip().lower()
-        if not host or host == "localhost" or "." not in host:
-            return False
-        if host.endswith((".local", ".lan", ".home.arpa", ".internal")):
-            return False
-        try:
-            ip = ipaddress.ip_address(host)
-            return not (ip.is_loopback or ip.is_private)
-        except ValueError:
-            return not host.endswith(".id")
+        return not _is_local_host_url(ollama_base_url)
     return True
 
 
@@ -212,8 +229,38 @@ def assess_uupdp_posture(
 ) -> dict[str, Any]:
     """Evaluate Sentinel's UU PDP & PP 33/2026 posture using ``uupdp-mcp-skill``."""
     backend = _load_uupdp_backend()
-    cross_border = is_cross_border_provider(active_provider, cfg.ollama_base_url)
+    cross_border = is_cross_border_provider(
+        active_provider,
+        cfg.ollama_base_url,
+        openai_base_url=cfg.openai_base_url,
+        data_residency=cfg.data_residency,
+    )
     normalized_role = role if role in ("pengendali", "prosesor") else "pengendali"
+
+    observed_evidence: dict[str, Any] = {
+        "pii_redaction_enabled": cfg.enable_pii_redaction,
+        "api_key_configured": bool(cfg.api_key),
+        "admin_api_key_configured": bool(cfg.admin_api_key),
+        "policy_mode": cfg.policy_mode,
+        "cache_ttl_seconds": cfg.cache_ttl_seconds,
+        "sqlite_plaintext_storage": True,
+        "encryption_at_rest_verified": False,
+        "data_residency_mode": cfg.data_residency,
+        "cross_border_transfer_inferred": cross_border,
+    }
+    org_attestation: dict[str, str | bool] = {
+        "explicit_consent": "unknown",
+        "purpose_limitation": "unknown",
+        "retention_policy": "unknown",
+        "encryption_at_rest": "unknown",
+        "breach_notification_72h": "unknown",
+        "dpo_assigned": "unknown",
+        "data_subject_rights": "unknown",
+    }
+    if checklist_overrides:
+        for k, v in checklist_overrides.items():
+            if k in org_attestation:
+                org_attestation[k] = bool(v)
 
     profile: dict[str, Any] = {
         "role": normalized_role,
@@ -228,6 +275,11 @@ def assess_uupdp_posture(
     recommendations = build_gateway_recommendations(
         cfg, provider=active_provider, cross_border=cross_border
     )
+    recommendations.append(
+        "Catatan penyimpanan: SQLite semantic_cache & audit_logs menyimpan teks biasa "
+        "(plaintext) tanpa enkripsi at-rest bawaan; gunakan enkripsi disk/volume atau SQLCipher "
+        "bila diperlukan."
+    )
 
     if backend is None:
         recommendations.insert(
@@ -237,6 +289,7 @@ def assess_uupdp_posture(
             "& PP No. 33/2026 serta MCP server kepatuhan.",
         )
         return {
+            "readiness_checklist_only": True,
             "package_installed": False,
             "package_name": UUPDP_PYPI_PACKAGE,
             "package_version": None,
@@ -244,7 +297,10 @@ def assess_uupdp_posture(
             "legal_review_status": None,
             "legal_reviewer": None,
             "law_reference": "UU No. 27 Tahun 2022 tentang Pelindungan Data Pribadi",
-            "disclaimer": "Alat bantu teknis rekayasa privasi, bukan nasihat hukum.",
+            "disclaimer": (
+                "Daftar periksa kesiapan teknis, bukan penetapan kepatuhan hukum "
+                "atau nasihat hukum."
+            ),
             "repository_url": UUPDP_REPO_URL,
             "pypi_url": UUPDP_PYPI_URL,
             "install_hint": UUPDP_INSTALL_HINT,
@@ -252,6 +308,8 @@ def assess_uupdp_posture(
             "cross_border_transfer": cross_border,
             "pii_redaction_enabled": cfg.enable_pii_redaction,
             "api_key_configured": bool(cfg.api_key),
+            "observed_technical_evidence": observed_evidence,
+            "organizational_attestation": org_attestation,
             "system_profile": profile,
             "applicable_controls": [],
             "readiness_audit": None,
@@ -264,23 +322,26 @@ def assess_uupdp_posture(
     else:
         matched_controls = catalog.map_system_to_controls(profile)
 
+    # Never infer organizational compliance controls from cache TTL, PII redaction, or DPO trigger
     checklist: dict[str, Any] = {
         "system_name": cfg.app_name,
         "explicit_consent": False,
-        "purpose_limitation": True,
-        "retention_policy": cfg.cache_ttl_seconds > 0,
-        "encryption_at_rest": cfg.enable_pii_redaction,
+        "purpose_limitation": False,
+        "retention_policy": False,
+        "encryption_at_rest": False,
         "breach_notification_72h": False,
-        "dpo_assigned": dpo_applicable,
+        "dpo_assigned": False,
         "data_subject_rights": False,
     }
     if checklist_overrides:
         for k, v in checklist_overrides.items():
-            checklist[k] = bool(v)
+            if k in checklist:
+                checklist[k] = bool(v)
 
-    readiness = backend.audit_fn(checklist)
+    readiness = backend.audit_fn(checklist) if checklist_overrides is not None else None
 
     return {
+        "readiness_checklist_only": True,
         "package_installed": True,
         "package_name": UUPDP_PYPI_PACKAGE,
         "package_version": backend.package_version,
@@ -288,7 +349,10 @@ def assess_uupdp_posture(
         "legal_review_status": getattr(catalog.manifest, "review_status", None),
         "legal_reviewer": getattr(catalog.manifest, "reviewer", None),
         "law_reference": catalog.manifest.law_reference,
-        "disclaimer": catalog.manifest.disclaimer,
+        "disclaimer": (
+            f"{catalog.manifest.disclaimer} Output ini adalah daftar periksa kesiapan "
+            "teknis (bukan penetapan kepatuhan hukum)."
+        ),
         "repository_url": UUPDP_REPO_URL,
         "pypi_url": UUPDP_PYPI_URL,
         "install_hint": UUPDP_INSTALL_HINT,
@@ -296,6 +360,8 @@ def assess_uupdp_posture(
         "cross_border_transfer": cross_border,
         "pii_redaction_enabled": cfg.enable_pii_redaction,
         "api_key_configured": bool(cfg.api_key),
+        "observed_technical_evidence": observed_evidence,
+        "organizational_attestation": org_attestation,
         "system_profile": profile,
         "applicable_controls": [ctrl.to_dict() for ctrl in matched_controls],
         "readiness_audit": readiness,

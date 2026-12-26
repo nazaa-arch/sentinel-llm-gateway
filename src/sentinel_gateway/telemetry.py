@@ -399,6 +399,16 @@ class TelemetryStore:
             for r in rows
         ]
 
+    def ping(self) -> bool:
+        """Verify SQLite connectivity for readiness checks."""
+        try:
+            with self._lock:
+                conn = self._ensure_connected()
+                conn.execute("SELECT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
+
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:

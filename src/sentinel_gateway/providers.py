@@ -536,7 +536,7 @@ class ProviderRouter:
         self.settings = settings
         self.local_demo = LocalDemoProvider(simulated_latency_ms=simulated_demo_latency_ms)
         self._http_client: httpx.AsyncClient | None = None
-        self._inflight: dict[str, asyncio.Future[ProviderResult]] = {}
+        self._inflight: dict[str, asyncio.Task[ProviderResult]] = {}
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
@@ -562,8 +562,25 @@ class ProviderRouter:
         requested_provider: ProviderName | None = None,
         requested_model: str | None = None,
     ) -> tuple[ProviderName, str]:
-        """Resolve effective provider and default model name."""
-        provider: ProviderName = requested_provider or self.settings.provider
+        """Resolve effective provider and model name with explicit model-prefix routing."""
+        if requested_provider is not None:
+            provider: ProviderName = requested_provider
+        elif requested_model:
+            lower = requested_model.strip().lower()
+            if lower.startswith("sentinel-demo"):
+                provider = "local-demo"
+            elif lower.startswith("gemini-") and self.settings.gemini_api_key:
+                provider = "gemini"
+            elif (
+                lower.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-"))
+                and self.settings.openai_api_key
+            ):
+                provider = "openai"
+            else:
+                provider = self.settings.provider
+        else:
+            provider = self.settings.provider
+
         if requested_model:
             return provider, requested_model
         if provider == "ollama":
@@ -575,13 +592,17 @@ class ProviderRouter:
         return provider, self.settings.model
 
     def list_available_models(self) -> list[dict[str, Any]]:
-        """Return OpenAI-compatible model descriptors for configured and demo backends."""
-        candidates: list[tuple[str, str]] = [
-            (self.settings.model, "sentinel-local-demo"),
-            (self.settings.ollama_model, "ollama"),
-            (self.settings.gemini_model, "google-gemini"),
-            (self.settings.openai_model, "openai"),
-        ]
+        """Return OpenAI-compatible model descriptors ONLY for configured/callable backends."""
+        candidates: list[tuple[str, str]] = []
+        if self.settings.provider == "local-demo" or self.settings.fallback_to_local_demo:
+            candidates.append((self.settings.model, "sentinel-local-demo"))
+        if self.settings.provider == "ollama":
+            candidates.append((self.settings.ollama_model, "ollama"))
+        if self.settings.gemini_api_key:
+            candidates.append((self.settings.gemini_model, "google-gemini"))
+        if self.settings.openai_api_key:
+            candidates.append((self.settings.openai_model, "openai"))
+
         seen: set[str] = set()
         models: list[dict[str, Any]] = []
         for model_id, owner in candidates:
@@ -636,8 +657,12 @@ class ProviderRouter:
                     client=client,
                 )
                 return await adapter_o.complete(messages, model, temperature, max_tokens)
-        except Exception as exc:
-            if not self.settings.fallback_to_local_demo:
+        except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
+            allow_fallback = (
+                self.settings.fallback_to_local_demo
+                and self.settings.environment.lower() != "production"
+            )
+            if not allow_fallback:
                 raise
             fallback = await self.local_demo.complete(
                 messages, "sentinel-demo-v1", temperature, max_tokens
@@ -666,28 +691,29 @@ class ProviderRouter:
         max_tokens: int | None = 512,
         coalesce_key: str | None = None,
     ) -> ProviderResult:
-        """Dispatch request to upstream provider with optional single-flight stampede protection."""
+        """Dispatch request with cancellation-safe single-flight stampede protection."""
         provider, model = self.resolve_provider_and_model(requested_provider, requested_model)
         if not coalesce_key:
             return await self._dispatch_once(messages, provider, model, temperature, max_tokens)
 
         existing = self._inflight.get(coalesce_key)
         if existing is not None:
-            shared = await existing
+            shared = await asyncio.shield(existing)
             return replace(shared, coalesced=True)
 
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[ProviderResult] = loop.create_future()
-        self._inflight[coalesce_key] = fut
-        try:
-            res = await self._dispatch_once(messages, provider, model, temperature, max_tokens)
-            fut.set_result(res)
-            return res
-        except Exception as exc:
-            fut.set_exception(exc)
-            raise
-        finally:
-            self._inflight.pop(coalesce_key, None)
+        task: asyncio.Task[ProviderResult] = asyncio.create_task(
+            self._dispatch_once(messages, provider, model, temperature, max_tokens)
+        )
+        self._inflight[coalesce_key] = task
+
+        def _cleanup(done_task: asyncio.Task[ProviderResult]) -> None:
+            if self._inflight.get(coalesce_key) is done_task:
+                self._inflight.pop(coalesce_key, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     async def stream(
         self,
@@ -755,8 +781,12 @@ class ProviderRouter:
                     yield ""
 
             return provider, model, None, False, _empty()
-        except Exception as exc:
-            if not self.settings.fallback_to_local_demo:
+        except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
+            allow_fallback = (
+                self.settings.fallback_to_local_demo
+                and self.settings.environment.lower() != "production"
+            )
+            if not allow_fallback:
                 raise
             warn = (
                 f"Upstream provider '{provider}' unavailable "
