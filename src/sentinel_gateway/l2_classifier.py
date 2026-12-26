@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import math
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -99,6 +101,76 @@ class OllamaJudgeBackend:
                 reason=str(parsed.get("reason", "ollama_judge"))[:120],
                 backend=self.name,
             )
+
+
+class OnnxPromptGuardBackend:
+    """CPU-friendly ONNX INT8 Prompt-Guard / DeBERTa classifier running off the event loop."""
+
+    name = "onnx-prompt-guard"
+
+    def __init__(
+        self,
+        model_path: str,
+        tokenizer_path: str | None = None,
+        *,
+        threshold: float = 0.70,
+        max_length: int = 512,
+    ) -> None:
+        self.model_path = model_path
+        self.tokenizer_path = tokenizer_path
+        self.threshold = threshold
+        self.max_length = max_length
+        self._session: Any = None
+        self._tokenizer: Any = None
+
+    def _ensure_loaded(self) -> tuple[Any, Any]:
+        if self._session is not None and self._tokenizer is not None:
+            return self._session, self._tokenizer
+        try:
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+        except ImportError as exc:
+            raise RuntimeError(
+                "onnxruntime and tokenizers are required for OnnxPromptGuardBackend "
+                '(install with: pip install "sentinel-llm-gateway[onnx]").'
+            ) from exc
+
+        self._session = ort.InferenceSession(
+            self.model_path, providers=["CPUExecutionProvider"]
+        )
+        tok_path = self.tokenizer_path or self.model_path.replace(".onnx", "_tokenizer.json")
+        self._tokenizer = Tokenizer.from_file(tok_path)
+        return self._session, self._tokenizer
+
+    def _predict_sync(self, text: str) -> L2Verdict:
+        import numpy as np
+
+        session, tokenizer = self._ensure_loaded()
+        enc = tokenizer.encode(text[:2000])
+        ids = enc.ids[: self.max_length]
+        mask = [1] * len(ids)
+        inputs = {
+            "input_ids": np.array([ids], dtype=np.int64),
+            "attention_mask": np.array([mask], dtype=np.int64),
+        }
+        logits = session.run(None, inputs)[0][0]
+        if len(logits) >= 2:
+            exp0 = math.exp(float(logits[0]))
+            exp1 = math.exp(float(logits[1]))
+            score = exp1 / (exp0 + exp1)
+        else:
+            score = 1.0 / (1.0 + math.exp(-float(logits[0])))
+        score = round(min(max(score, 0.0), 1.0), 4)
+        return L2Verdict(
+            is_adversarial=score >= self.threshold,
+            score=score,
+            reason="onnx_deberta_score",
+            backend=self.name,
+        )
+
+    async def classify(self, text: str) -> L2Verdict:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._predict_sync, text)
 
 
 def in_gray_zone(risk_score: float, warn_threshold: float, block_threshold: float) -> bool:

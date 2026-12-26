@@ -66,9 +66,11 @@ class Settings(BaseModel):
     restore_pii_by_default: bool = False
     allow_client_policy_downgrade: bool = False
     allow_client_provider_override: bool = False
-    l2_backend: Literal["none", "heuristic", "ollama"] = "none"
+    l2_backend: Literal["none", "heuristic", "ollama", "onnx"] = "none"
     l2_model: str = "llama3.1:8b"
+    l2_model_path: str | None = None
     l2_fail_closed: bool = False
+    enable_streaming_dlp: bool = True
 
     # Semantic cache
     enable_semantic_cache: bool = True

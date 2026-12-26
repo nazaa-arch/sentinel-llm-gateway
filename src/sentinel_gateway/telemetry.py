@@ -9,11 +9,15 @@ import time
 from collections import OrderedDict, deque
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from sentinel_gateway.providers import estimate_cost_usd
 from sentinel_gateway.schemas import AuditRecord, MetricsSummary
+
+if TYPE_CHECKING:
+    from sentinel_gateway.storage import EnvelopeCipher
 
 _LATENCY_WINDOW_SIZE = 4096
 
@@ -73,11 +77,66 @@ class SlidingWindowRateLimiter:
             return int(remaining) + (1 if remaining % 1 > 0 else 0)
 
 
+class RedisSlidingWindowRateLimiter:
+    """Distributed Redis RPM rate limiter with automatic local fallback if Redis is down."""
+
+    def __init__(
+        self,
+        redis_url: str,
+        max_requests_per_minute: int = 120,
+        key_prefix: str = "sentinel:rl",
+    ) -> None:
+        self.redis_url = redis_url
+        self.max_rpm = max_requests_per_minute
+        self.key_prefix = key_prefix
+        self._fallback = SlidingWindowRateLimiter(max_requests_per_minute=max_requests_per_minute)
+        self._client = None
+        try:
+            import redis
+
+            self._client = redis.Redis.from_url(
+                redis_url, socket_connect_timeout=0.5, socket_timeout=0.5, decode_responses=True
+            )
+        except Exception:  # noqa: BLE001
+            self._client = None
+
+    def _bucket_key(self, client_key: str) -> str:
+        minute_bucket = int(time.time() // 60)
+        return f"{self.key_prefix}:{client_key}:{minute_bucket}"
+
+    def allow(self, client_key: str) -> bool:
+        if self._client is None:
+            return self._fallback.allow(client_key)
+        try:
+            key = self._bucket_key(client_key)
+            pipe = self._client.pipeline()
+            pipe.incr(key)
+            pipe.expire(key, 65)
+            count, _ = pipe.execute()
+            return int(count) <= self.max_rpm
+        except Exception:  # noqa: BLE001
+            return self._fallback.allow(client_key)
+
+    def retry_after_seconds(self, client_key: str) -> int:
+        if self._client is None:
+            return self._fallback.retry_after_seconds(client_key)
+        try:
+            ttl = self._client.ttl(self._bucket_key(client_key))
+            return max(1, int(ttl)) if ttl and int(ttl) > 0 else 60
+        except Exception:  # noqa: BLE001
+            return self._fallback.retry_after_seconds(client_key)
+
+
 class TelemetryStore:
     """SQLite audit log with O(1) incremental metrics and ring-buffer percentile tracking."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        cipher: EnvelopeCipher | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
+        self.cipher = cipher
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
 
@@ -140,10 +199,16 @@ class TelemetryStore:
                     injection_score REAL NOT NULL DEFAULT 0.0,
                     toxicity_score REAL NOT NULL DEFAULT 0.0,
                     action_taken TEXT NOT NULL,
-                    redacted_prompt_preview TEXT NOT NULL
+                    redacted_prompt_preview TEXT NOT NULL,
+                    enc_version INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_logs);")}
+            if "enc_version" not in cols:
+                conn.execute(
+                    "ALTER TABLE audit_logs ADD COLUMN enc_version INTEGER NOT NULL DEFAULT 0;"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs (timestamp DESC);"
             )
@@ -230,6 +295,14 @@ class TelemetryStore:
 
         rounded_lat = round(latency_ms, 3)
         preview = redacted_prompt_preview.replace("\n", " ").strip()[:180]
+        if self.cipher is not None:
+            db_preview: str | sqlite3.Binary = sqlite3.Binary(
+                self.cipher.encrypt(preview, b"audit")
+            )
+            enc_ver = 1
+        else:
+            db_preview = preview
+            enc_ver = 0
         with self._lock:
             conn = self._ensure_connected()
             with conn:
@@ -239,9 +312,10 @@ class TelemetryStore:
                         timestamp, provider, model, latency_ms, prompt_tokens_est,
                         completion_tokens_est, estimated_cost_usd, estimated_cost_saved_usd,
                         cache_hit, cache_similarity, pii_count, pii_types_json,
-                        injection_score, toxicity_score, action_taken, redacted_prompt_preview
+                        injection_score, toxicity_score, action_taken, redacted_prompt_preview,
+                        enc_version
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         timestamp,
@@ -259,7 +333,8 @@ class TelemetryStore:
                         round(injection_score, 4),
                         round(toxicity_score, 4),
                         action_taken,
-                        preview,
+                        db_preview,
+                        enc_ver,
                     ),
                 )
             # Incremental O(1) in-memory update
@@ -377,6 +452,16 @@ class TelemetryStore:
                     (safe_limit,),
                 ).fetchall()
 
+        def _decode_preview(raw: object) -> str:
+            if self.cipher is not None:
+                return self.cipher.decrypt(
+                    bytes(raw) if isinstance(raw, bytes | bytearray) else str(raw),
+                    b"audit",
+                )
+            if isinstance(raw, bytes | bytearray):
+                return raw.decode("utf-8", errors="replace")
+            return str(raw)
+
         return [
             AuditRecord(
                 id=r[0],
@@ -394,7 +479,7 @@ class TelemetryStore:
                 injection_score=r[12],
                 toxicity_score=r[13],
                 action_taken=r[14],
-                redacted_prompt_preview=r[15],
+                redacted_prompt_preview=_decode_preview(r[15]),
             )
             for r in rows
         ]

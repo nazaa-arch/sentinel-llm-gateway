@@ -415,6 +415,7 @@
       <button class="tab-btn active" data-tab="playground">Chat Playground</button>
       <button class="tab-btn" data-tab="inspector">Live Guardrails &amp; PII Inspector</button>
       <button class="tab-btn" data-tab="telemetry">Telemetry &amp; Audit Dashboard</button>
+      <button class="tab-btn" data-tab="tenants">Tenants &amp; Enterprise</button>
     </div>
 
     <!-- TAB 1: CHAT PLAYGROUND -->
@@ -647,6 +648,53 @@
               <tr><td colspan="8" class="empty">No requests logged yet.</td></tr>
             </tbody>
           </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: MULTI-TENANT ADMIN & ENTERPRISE STATUS -->
+    <section id="tab-tenants" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>Enterprise v2.1 Runtime Posture</span>
+            <span class="mono" style="color: var(--text-muted);">GET /health</span>
+          </div>
+          <div id="enterprise-badges" class="chip-list" style="margin-bottom: 14px;">
+            <span class="empty">Loading enterprise feature flags...</span>
+          </div>
+
+          <div class="card-title" style="margin-top: 12px;">
+            <span>Register New Tenant</span>
+            <span class="mono" style="color: var(--text-muted);">POST /v1/admin/tenants</span>
+          </div>
+          <div style="display:grid; gap:8px;">
+            <input id="t-id" type="text" placeholder="tenant_id (e.g. sba-studio)" style="background:var(--bg-input);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:8px;font-size:13px;" />
+            <input id="t-name" type="text" placeholder="Display Name (e.g. SBA Studio AI)" style="background:var(--bg-input);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:8px;font-size:13px;" />
+            <div style="display:flex; gap:8px;">
+              <input id="t-rpm" type="number" value="120" min="1" placeholder="RPM" style="flex:1;background:var(--bg-input);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:8px;font-size:13px;" />
+              <input id="t-cap" type="number" value="50" min="0" step="0.5" placeholder="Monthly USD Cap" style="flex:1;background:var(--bg-input);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:8px;font-size:13px;" />
+            </div>
+            <button class="btn btn-primary" id="btn-create-tenant">Create Tenant &amp; Mint Key</button>
+          </div>
+          <div id="tenant-minted-key" class="response-box mono" style="margin-top:10px; min-height:44px; padding:10px;">One-time API key will appear here after creation.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Registered Tenants</span>
+            <button class="btn btn-ghost" id="btn-refresh-tenants">Refresh Tenants</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Tenant ID</th><th>Name</th><th>Prefix</th><th>USD Cap</th><th>Status</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="tenants-tbody">
+                <tr><td colspan="6" class="empty">Enter Admin Key above and click Refresh Tenants.</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -930,9 +978,95 @@
       }
     });
 
+    // Multi-Tenant Admin & Enterprise Status
+    async function refreshTenants() {
+      try {
+        const hRes = await fetch("/health");
+        if (hRes.ok) {
+          const h = await hRes.json();
+          const ef = h.enterprise_features || {};
+          const badges = [
+            `AES-256-GCM: ${ef.encryption_at_rest ? "ON" : "OFF"}`,
+            `NER PII: ${ef.ner_pii ? "ON" : "OFF"}`,
+            `L2 Gate: ${ef.l2_backend || "none"}`,
+            `Streaming DLP: ${ef.streaming_dlp ? "ON" : "OFF"}`,
+            `Redis Sync: ${ef.redis_sync ? "ON" : "OFF"}`,
+          ];
+          document.getElementById("enterprise-badges").innerHTML = badges
+            .map((b) => `<span class="chip">${escapeHtml(b)}</span>`)
+            .join("");
+        }
+        const res = await fetch("/v1/admin/tenants", { headers: authHeaders() });
+        const tbody = document.getElementById("tenants-tbody");
+        if (!res.ok) {
+          tbody.innerHTML = `<tr><td colspan="6" class="empty">Admin API key required (HTTP ${res.status}).</td></tr>`;
+          return;
+        }
+        const tenants = await res.json();
+        tbody.innerHTML = tenants.length
+          ? tenants.map((t) => `<tr>
+              <td class="mono">${escapeHtml(t.tenant_id)}</td>
+              <td>${escapeHtml(t.name)}</td>
+              <td class="mono">${escapeHtml(t.key_prefix)}...</td>
+              <td class="mono">$${Number(t.monthly_usd_cap || 0).toFixed(2)}</td>
+              <td>${t.active ? '<span class="badge badge-hit">ACTIVE</span>' : '<span class="badge badge-miss">REVOKED</span>'}</td>
+              <td style="white-space:nowrap;">
+                <button class="btn btn-ghost" style="padding:3px 7px;font-size:11px;" onclick="rotateTenant('${escapeHtml(t.tenant_id)}')">Rotate</button>
+                <button class="btn btn-danger" style="padding:3px 7px;font-size:11px;" onclick="revokeTenant('${escapeHtml(t.tenant_id)}')">Revoke</button>
+              </td>
+            </tr>`).join("")
+          : `<tr><td colspan="6" class="empty">No tenants registered yet.</td></tr>`;
+      } catch {
+        // Ignore transient network errors
+      }
+    }
+
+    window.rotateTenant = async (tid) => {
+      const res = await fetch(`/v1/admin/tenants/${encodeURIComponent(tid)}/rotate`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        document.getElementById("tenant-minted-key").textContent = `Rotated key for ${tid}: ${d.api_key}`;
+        refreshTenants();
+      }
+    };
+
+    window.revokeTenant = async (tid) => {
+      await fetch(`/v1/admin/tenants/${encodeURIComponent(tid)}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      refreshTenants();
+    };
+
+    document.getElementById("btn-refresh-tenants").addEventListener("click", refreshTenants);
+    document.getElementById("btn-create-tenant").addEventListener("click", async () => {
+      const tenant_id = document.getElementById("t-id").value.trim();
+      const name = document.getElementById("t-name").value.trim();
+      const rate_limit_rpm = Number(document.getElementById("t-rpm").value || 120);
+      const monthly_usd_cap = Number(document.getElementById("t-cap").value || 50);
+      if (!tenant_id || !name) return;
+      const res = await fetch("/v1/admin/tenants", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ tenant_id, name, rate_limit_rpm, monthly_usd_cap }),
+      });
+      const out = document.getElementById("tenant-minted-key");
+      if (res.ok) {
+        const d = await res.json();
+        out.textContent = `Created ${d.tenant.tenant_id} — API Key (copy now): ${d.api_key}`;
+        refreshTenants();
+      } else {
+        out.textContent = `Failed (HTTP ${res.status}): ${await res.text()}`;
+      }
+    });
+
     // Initial load
     document.getElementById("chat-input").value = PRESETS["id-pii"];
     refreshHealth();
+    refreshTenants();
   </script>
 </body>
 </html>

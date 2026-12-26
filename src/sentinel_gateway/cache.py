@@ -12,8 +12,12 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from sentinel_gateway.storage import EnvelopeCipher
 
 # High-frequency bilingual (EN + ID) boilerplate and stopwords stripped before vectorization
 # so shared phrasing ("how do I...", "tolong jelaskan...") does not cause false-positive hits.
@@ -587,12 +591,14 @@ class SemanticCache:
         ttl_seconds: int = 3600,
         max_entries: int = 2000,
         max_scopes: int = 256,
+        cipher: EnvelopeCipher | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.default_threshold = default_threshold
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries
         self.max_scopes = max_scopes
+        self.cipher = cipher
         self.vectorizer = PromptVectorizer()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
@@ -637,13 +643,26 @@ class SemanticCache:
                     completion_tokens_est INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    blind_index TEXT,
+                    enc_version INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(semantic_cache);")}
+            if "blind_index" not in cols:
+                conn.execute("ALTER TABLE semantic_cache ADD COLUMN blind_index TEXT;")
+            if "enc_version" not in cols:
+                conn.execute(
+                    "ALTER TABLE semantic_cache ADD COLUMN enc_version INTEGER NOT NULL DEFAULT 0;"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_cache_exact "
                 "ON semantic_cache (exact_hash, scope_key);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cache_blind "
+                "ON semantic_cache (blind_index, scope_key);"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_cache_scope_exp "
@@ -696,17 +715,44 @@ class SemanticCache:
         ).fetchall()
 
         idx = _ScopeVectorIndex(self.vectorizer.dim)
+        aad = scope_key.encode("utf-8")
         for r in rows:
             vec = np.frombuffer(r[5], dtype=np.float32)
             if vec.shape == (self.vectorizer.dim,):
+                raw_resp = r[2]
+                raw_prompt = r[9]
+                if self.cipher is not None:
+                    resp_payload = (
+                        bytes(raw_resp)
+                        if isinstance(raw_resp, bytes | bytearray)
+                        else str(raw_resp)
+                    )
+                    resp_str = self.cipher.decrypt(resp_payload, aad=aad)
+                    prompt_str = self.cipher.decrypt(
+                        bytes(raw_prompt)
+                        if isinstance(raw_prompt, bytes | bytearray)
+                        else str(raw_prompt),
+                        aad=aad,
+                    )
+                else:
+                    resp_str = (
+                        raw_resp.decode("utf-8", errors="replace")
+                        if isinstance(raw_resp, bytes | bytearray)
+                        else str(raw_resp)
+                    )
+                    prompt_str = (
+                        raw_prompt.decode("utf-8", errors="replace")
+                        if isinstance(raw_prompt, bytes | bytearray)
+                        else str(raw_prompt)
+                    )
                 polarity_fp, numeric_fp, placeholder_fp = extract_semantic_guard_fingerprint(
-                    str(r[9])
+                    prompt_str
                 )
                 idx.entries.append(
                     _HotCacheEntry(
                         entry_id=int(r[0]),
                         exact_hash=str(r[1]),
-                        response_text=str(r[2]),
+                        response_text=resp_str,
                         provider=str(r[3]),
                         model=str(r[4]),
                         prompt_tokens_est=int(r[6]),
@@ -872,26 +918,44 @@ class SemanticCache:
                     "DELETE FROM semantic_cache WHERE exact_hash = ? AND scope_key = ?",
                     (exact_hash, scope_key),
                 )
+                if self.cipher is not None:
+                    aad = scope_key.encode("utf-8")
+                    db_prompt: str | sqlite3.Binary = sqlite3.Binary(
+                        self.cipher.encrypt(prompt, aad=aad)
+                    )
+                    db_response: str | sqlite3.Binary = sqlite3.Binary(
+                        self.cipher.encrypt(response_text, aad=aad)
+                    )
+                    blind_idx: str | None = self.cipher.blind_index(prompt)
+                    enc_ver = 1
+                else:
+                    db_prompt = prompt
+                    db_response = response_text
+                    blind_idx = None
+                    enc_ver = 0
                 cur = conn.execute(
                     """
                     INSERT INTO semantic_cache (
                         exact_hash, scope_key, model, provider, prompt_text, response_text,
-                        embedding, prompt_tokens_est, completion_tokens_est, created_at, expires_at
+                        embedding, prompt_tokens_est, completion_tokens_est, created_at,
+                        expires_at, blind_index, enc_version
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         exact_hash,
                         scope_key,
                         model,
                         provider,
-                        prompt,
-                        response_text,
+                        db_prompt,
+                        db_response,
                         embedding,
                         prompt_tokens_est,
                         completion_tokens_est,
                         now,
                         expires_at,
+                        blind_idx,
+                        enc_ver,
                     ),
                 )
                 new_id = int(cur.lastrowid or 0)
@@ -958,6 +1022,14 @@ class SemanticCache:
                     for idx in self._scopes.values():
                         idx.prune_expired(now)
             return int(conn.execute("SELECT COUNT(*) FROM semantic_cache").fetchone()[0])
+
+    def drop_scope(self, scope_key: str | None = None) -> None:
+        """Invalidate hot RAM scope cache (used by cross-worker Redis pub/sub)."""
+        with self._lock:
+            if scope_key is None:
+                self._scopes.clear()
+            else:
+                self._scopes.pop(scope_key, None)
 
     def clear(self) -> int:
         """Remove all cache entries from SQLite and clear the hot RAM index."""

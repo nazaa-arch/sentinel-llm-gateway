@@ -52,7 +52,7 @@ def estimate_tokens(text: str) -> int:
 
 def estimate_messages_tokens(messages: list[ChatMessage]) -> int:
     """Estimate prompt tokens across chat messages including framing overhead."""
-    return sum(estimate_tokens(m.content) + 4 for m in messages)
+    return sum(estimate_tokens(m.text_content()) + 4 for m in messages)
 
 
 def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
@@ -100,8 +100,8 @@ class LocalDemoProvider:
         messages: list[ChatMessage],
         max_tokens: int | None = 512,
     ) -> str:
-        user_messages = [m.content for m in messages if m.role == "user"]
-        latest = user_messages[-1] if user_messages else messages[-1].content
+        user_messages = [m.text_content() for m in messages if m.role == "user"]
+        latest = user_messages[-1] if user_messages else messages[-1].text_content()
         lower = latest.lower()
         is_id = bool(_INDONESIAN_HINTS.search(latest))
         placeholders = _PLACEHOLDER_RE.findall(latest)
@@ -246,15 +246,22 @@ class OllamaProvider:
         model: str,
         temperature: float = 0.2,
         max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> ProviderResult:
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": [{"role": m.role, "content": m.text_content()} for m in messages],
             "stream": False,
             "options": {"temperature": temperature},
         }
         if max_tokens is not None:
             payload["options"]["num_predict"] = max_tokens
+        if tools:
+            payload["tools"] = tools
+        if response_format and response_format.get("type") == "json_object":
+            payload["format"] = "json"
 
         async with _borrow_http_client(self._client, self.timeout) as client:
             resp = await client.post(f"{self.base_url}/api/chat", json=payload)
@@ -278,15 +285,22 @@ class OllamaProvider:
         model: str,
         temperature: float = 0.2,
         max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": [{"role": m.role, "content": m.text_content()} for m in messages],
             "stream": True,
             "options": {"temperature": temperature},
         }
         if max_tokens is not None:
             payload["options"]["num_predict"] = max_tokens
+        if tools:
+            payload["tools"] = tools
+        if response_format and response_format.get("type") == "json_object":
+            payload["format"] = "json"
 
         async with (
             _borrow_http_client(self._client, self.timeout) as client,
@@ -321,17 +335,18 @@ class GeminiProvider:
         model: str,
         temperature: float,
         max_tokens: int | None,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not _GEMINI_MODEL_RE.fullmatch(model):
             raise ValueError("Invalid Gemini model identifier")
 
-        system_parts = [m.content for m in messages if m.role == "system"]
+        system_parts = [m.text_content() for m in messages if m.role == "system"]
         contents = []
         for msg in messages:
             if msg.role == "system":
                 continue
             role = "model" if msg.role == "assistant" else "user"
-            contents.append({"role": role, "parts": [{"text": msg.content}]})
+            contents.append({"role": role, "parts": [{"text": msg.text_content()}]})
 
         if not contents:
             fallback_text = "\n".join(system_parts) if system_parts else ""
@@ -344,6 +359,8 @@ class GeminiProvider:
         }
         if max_tokens is not None:
             payload["generationConfig"]["maxOutputTokens"] = max_tokens
+        if response_format and response_format.get("type") == "json_object":
+            payload["generationConfig"]["responseMimeType"] = "application/json"
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(system_parts)}]}
         return payload
@@ -443,6 +460,10 @@ class OpenAIProvider:
         model: str,
         temperature: float = 0.2,
         max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> ProviderResult:
         payload: dict[str, Any] = {
             "model": model,
@@ -451,6 +472,12 @@ class OpenAIProvider:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if tools:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+        if response_format is not None:
+            payload["response_format"] = response_format
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -482,6 +509,10 @@ class OpenAIProvider:
         model: str,
         temperature: float = 0.2,
         max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
         payload: dict[str, Any] = {
             "model": model,
@@ -491,6 +522,12 @@ class OpenAIProvider:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if tools:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+        if response_format is not None:
+            payload["response_format"] = response_format
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -625,6 +662,10 @@ class ProviderRouter:
         model: str,
         temperature: float,
         max_tokens: int | None,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> ProviderResult:
         if provider == "local-demo":
             return await self.local_demo.complete(messages, model, temperature, max_tokens)
@@ -637,7 +678,14 @@ class ProviderRouter:
                     self.settings.provider_timeout_seconds,
                     client=client,
                 )
-                return await adapter.complete(messages, model, temperature, max_tokens)
+                return await adapter.complete(
+                    messages,
+                    model,
+                    temperature,
+                    max_tokens,
+                    tools=tools,
+                    response_format=response_format,
+                )
             if provider == "gemini":
                 if not self.settings.gemini_api_key:
                     raise RuntimeError("SENTINEL_GEMINI_API_KEY is not configured")
@@ -656,7 +704,15 @@ class ProviderRouter:
                     self.settings.provider_timeout_seconds,
                     client=client,
                 )
-                return await adapter_o.complete(messages, model, temperature, max_tokens)
+                return await adapter_o.complete(
+                    messages,
+                    model,
+                    temperature,
+                    max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                )
         except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
             allow_fallback = (
                 self.settings.fallback_to_local_demo
@@ -690,11 +746,24 @@ class ProviderRouter:
         temperature: float = 0.2,
         max_tokens: int | None = 512,
         coalesce_key: str | None = None,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> ProviderResult:
         """Dispatch request with cancellation-safe single-flight stampede protection."""
         provider, model = self.resolve_provider_and_model(requested_provider, requested_model)
         if not coalesce_key:
-            return await self._dispatch_once(messages, provider, model, temperature, max_tokens)
+            return await self._dispatch_once(
+                messages,
+                provider,
+                model,
+                temperature,
+                max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+            )
 
         existing = self._inflight.get(coalesce_key)
         if existing is not None:
@@ -702,7 +771,16 @@ class ProviderRouter:
             return replace(shared, coalesced=True)
 
         task: asyncio.Task[ProviderResult] = asyncio.create_task(
-            self._dispatch_once(messages, provider, model, temperature, max_tokens)
+            self._dispatch_once(
+                messages,
+                provider,
+                model,
+                temperature,
+                max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+            )
         )
         self._inflight[coalesce_key] = task
 
@@ -722,6 +800,10 @@ class ProviderRouter:
         requested_model: str | None = None,
         temperature: float = 0.2,
         max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> tuple[str, str, str | None, bool, AsyncIterator[str]]:
         """Prepare an async chunk stream: (provider, model, warning, fallback_used, iter)."""
         provider, model = self.resolve_provider_and_model(requested_provider, requested_model)
@@ -741,7 +823,14 @@ class ProviderRouter:
                     self.settings.ollama_base_url,
                     self.settings.provider_timeout_seconds,
                     client=client,
-                ).stream_complete(messages, model, temperature, max_tokens)
+                ).stream_complete(
+                    messages,
+                    model,
+                    temperature,
+                    max_tokens,
+                    tools=tools,
+                    response_format=response_format,
+                )
             elif provider == "gemini":
                 if not self.settings.gemini_api_key:
                     raise RuntimeError("SENTINEL_GEMINI_API_KEY is not configured")
@@ -758,7 +847,15 @@ class ProviderRouter:
                     self.settings.openai_base_url,
                     self.settings.provider_timeout_seconds,
                     client=client,
-                ).stream_complete(messages, model, temperature, max_tokens)
+                ).stream_complete(
+                    messages,
+                    model,
+                    temperature,
+                    max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                )
             else:
                 raw_iter = self.local_demo.stream_complete(
                     messages, model, temperature, max_tokens

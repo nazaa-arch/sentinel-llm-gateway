@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Str
 
 from sentinel_gateway import __version__
 from sentinel_gateway.cache import SemanticCache, normalize_for_exact_hash
+from sentinel_gateway.cache_invalidate import CacheInvalidator
 from sentinel_gateway.compliance import (
     assess_uupdp_posture,
     classify_pii_uupdp,
@@ -35,6 +36,7 @@ from sentinel_gateway.l2_classifier import (
     HeuristicL2Backend,
     L2ClassifierGate,
     OllamaJudgeBackend,
+    OnnxPromptGuardBackend,
 )
 from sentinel_gateway.observability import LatencyHistogram, new_request_id
 from sentinel_gateway.pii import PIIRedactor, PIIVault, StreamingPIIRestorer
@@ -69,7 +71,13 @@ from sentinel_gateway.schemas import (
     UUPDPAssessRequest,
     UUPDPComplianceResponse,
 )
-from sentinel_gateway.telemetry import SlidingWindowRateLimiter, TelemetryStore
+from sentinel_gateway.storage import EnvelopeCipher
+from sentinel_gateway.stream_dlp import SlidingWindowDLP
+from sentinel_gateway.telemetry import (
+    RedisSlidingWindowRateLimiter,
+    SlidingWindowRateLimiter,
+    TelemetryStore,
+)
 from sentinel_gateway.tenants import TenantRecord, TenantStore
 from sentinel_gateway.tools import (
     ToolValidationError,
@@ -271,18 +279,37 @@ def create_app(
             OllamaJudgeBackend(base_url=cfg.ollama_base_url, model=cfg.l2_model),
             fail_closed=cfg.l2_fail_closed,
         )
+    elif cfg.l2_backend == "onnx" and cfg.l2_model_path:
+        l2_gate = L2ClassifierGate(
+            OnnxPromptGuardBackend(model_path=cfg.l2_model_path),
+            fail_closed=cfg.l2_fail_closed,
+        )
 
+    envelope_cipher = EnvelopeCipher.from_base64(cfg.master_key) if cfg.master_key else None
     cache = SemanticCache(
         db_path=cfg.db_path,
         default_threshold=cfg.cache_similarity_threshold,
         ttl_seconds=cfg.cache_ttl_seconds,
         max_entries=cfg.cache_max_entries,
+        cipher=envelope_cipher,
     )
-    telemetry = TelemetryStore(db_path=cfg.db_path)
+    telemetry = TelemetryStore(db_path=cfg.db_path, cipher=envelope_cipher)
     tenant_store = TenantStore(db_path=cfg.db_path)
     latency_hist = LatencyHistogram()
     router = ProviderRouter(cfg, simulated_demo_latency_ms=simulated_demo_latency_ms)
-    rate_limiter = SlidingWindowRateLimiter(max_requests_per_minute=cfg.rate_limit_rpm)
+    rate_limiter: SlidingWindowRateLimiter | RedisSlidingWindowRateLimiter = (
+        RedisSlidingWindowRateLimiter(
+            redis_url=cfg.redis_url, max_requests_per_minute=cfg.rate_limit_rpm
+        )
+        if cfg.redis_url
+        else SlidingWindowRateLimiter(max_requests_per_minute=cfg.rate_limit_rpm)
+    )
+    cache_invalidator: CacheInvalidator | None = None
+    if cfg.redis_url:
+        try:
+            cache_invalidator = CacheInvalidator(cfg.redis_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Redis cache invalidator unavailable: %s", type(exc).__name__)
     pii_hmac_secret = (cfg.api_key or secrets.token_hex(32)).encode("utf-8")
 
     @asynccontextmanager
@@ -290,9 +317,13 @@ def create_app(
         cache.initialize()
         telemetry.initialize()
         tenant_store.initialize()
+        if cache_invalidator is not None:
+            cache_invalidator.start(cache.drop_scope)
         try:
             yield
         finally:
+            if cache_invalidator is not None:
+                await cache_invalidator.stop()
             await router.aclose()
             cache.close()
             telemetry.close()
@@ -519,6 +550,13 @@ def create_app(
             cache_entries=cache.count(),
             uupdp_catalog_installed=uupdp_ok,
             uupdp_catalog_version=cat_ver,
+            enterprise_features={
+                "encryption_at_rest": envelope_cipher is not None,
+                "ner_pii": cfg.enable_ner_pii,
+                "l2_backend": cfg.l2_backend,
+                "streaming_dlp": cfg.enable_streaming_dlp,
+                "redis_sync": cfg.redis_url is not None,
+            },
         )
 
     @app.get("/ready", response_model=ReadinessResponse, tags=["System"])
@@ -857,12 +895,12 @@ def create_app(
                 f"Client max_tokens clamped to server cap ({cfg.max_completion_tokens})."
             )
 
-        # 2. Extract user and tool prompt text for guardrail analysis
+        # 2. Extract user and tool prompt text for guardrail analysis (supports multimodal arrays)
         inspected_msgs = [m for m in payload.messages if m.role in ("user", "tool")]
         combined_user_text = (
-            "\n".join(m.content for m in inspected_msgs)
+            "\n".join(m.text_content() for m in inspected_msgs)
             if inspected_msgs
-            else payload.messages[-1].content
+            else payload.messages[-1].text_content()
         )
 
         guard_eval = guardrails.evaluate(combined_user_text, policy_mode=policy_mode)
@@ -894,9 +932,10 @@ def create_app(
         redacted_system_parts: list[str] = []
 
         for msg in payload.messages:
+            msg_text = msg.text_content()
             if msg.role == "tool":
                 tool_check = inspect_tool_result(
-                    msg.content,
+                    msg_text,
                     guardrails=guardrails,
                     redactor=redactor,
                     vault=vault,
@@ -914,10 +953,10 @@ def create_app(
                 if len(inspected_msgs) == 1:
                     candidate_text = guard_eval.sanitized_text
                 else:
-                    msg_eval = guardrails.evaluate(msg.content, policy_mode=policy_mode)
+                    msg_eval = guardrails.evaluate(msg_text, policy_mode=policy_mode)
                     candidate_text = msg_eval.sanitized_text
             else:
-                candidate_text = msg.content
+                candidate_text = msg_text
 
             pii_res = redactor.redact(candidate_text, vault=vault)
             all_pii_entities.extend(pii_res.entities)
@@ -925,14 +964,28 @@ def create_app(
                 redacted_user_parts.append(pii_res.redacted_text)
             elif msg.role == "system":
                 redacted_system_parts.append(pii_res.redacted_text)
-            outbound_content = pii_res.redacted_text if redact_pii else candidate_text
-            redacted_messages.append(ChatMessage(role=msg.role, content=outbound_content))
+
+            if isinstance(msg.content, list):
+                new_parts: list[dict[str, object]] = []
+                for part in msg.content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        part_txt = str(part.get("text") or "")
+                        red_part = redactor.redact(part_txt, vault=vault).redacted_text
+                        new_parts.append(
+                            {**part, "text": red_part if redact_pii else part_txt}
+                        )
+                    else:
+                        new_parts.append(part)
+                redacted_messages.append(ChatMessage(role=msg.role, content=new_parts))
+            else:
+                outbound_content = pii_res.redacted_text if redact_pii else candidate_text
+                redacted_messages.append(ChatMessage(role=msg.role, content=outbound_content))
 
         system_prompt = "\n".join(redacted_system_parts)
         if redacted_user_parts:
             redacted_prompt_preview = " | ".join(redacted_user_parts)
         else:
-            redacted_prompt_preview = redacted_messages[-1].content
+            redacted_prompt_preview = redacted_messages[-1].text_content()
         pii_types = [e.entity_type for e in all_pii_entities]
 
         # 4. Enforce block policy before touching cache or upstream provider
@@ -1109,6 +1162,9 @@ def create_app(
                         requested_model=payload.model,
                         temperature=payload.temperature,
                         max_tokens=effective_max_tokens,
+                        tools=payload.tools,
+                        tool_choice=payload.tool_choice,
+                        response_format=payload.response_format,
                     )
                 )
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
@@ -1139,16 +1195,47 @@ def create_app(
 
             async def _live_sse_stream() -> AsyncIterator[str]:
                 raw_chunks: list[str] = []
+                stream_dlp = (
+                    SlidingWindowDLP(
+                        redactor=redactor,
+                        vault=vault,
+                        window=64,
+                        transform_fn=lambda txt: _apply_output_guardrails(
+                            txt,
+                            redactor=redactor,
+                            redact_pii=redact_pii,
+                            vault=vault,
+                            warnings=[],
+                            strip_all_pii_for_cache=False,
+                        ),
+                    )
+                    if cfg.enable_streaming_dlp
+                    else None
+                )
                 yield _format_sse_chunk(completion_id, created_ts, stream_model, role="assistant")
                 try:
-                    # Collect upstream chunks so output guardrails inspect full Markdown/HTML/PII
-                    # boundaries before any byte is emitted or stored in semantic_cache.
                     async for piece in chunk_iter:
                         raw_chunks.append(piece)
+                        if stream_dlp is not None:
+                            safe_delta = stream_dlp.push(piece)
+                            if should_restore and safe_delta:
+                                safe_delta = restorer.push(safe_delta)
+                            if safe_delta:
+                                yield _format_sse_chunk(
+                                    completion_id, created_ts, stream_model, content=safe_delta
+                                )
                 except Exception as exc:
                     logger.warning("Upstream SSE stream interrupted: %s", type(exc).__name__)
                     partial_raw = "".join(raw_chunks)
-                    if partial_raw:
+                    if stream_dlp is not None:
+                        tail = stream_dlp.flush()
+                        if should_restore:
+                            tail = restorer.push(tail) + restorer.flush()
+                        if tail:
+                            yield _format_sse_chunk(
+                                completion_id, created_ts, stream_model, content=tail
+                            )
+                    elif partial_raw:
                         safe_partial = _apply_output_guardrails(
                             partial_raw,
                             redactor=redactor,
@@ -1201,29 +1288,37 @@ def create_app(
                     warnings=warnings,
                     strip_all_pii_for_cache=True,
                 )
-                client_safe_reply = _apply_output_guardrails(
-                    raw_reply,
-                    redactor=redactor,
-                    redact_pii=redact_pii,
-                    vault=vault,
-                    warnings=[],
-                    strip_all_pii_for_cache=False,
-                )
-                if should_restore:
-                    emitted_reply = restorer.push(client_safe_reply) + restorer.flush()
-                else:
-                    emitted_reply = client_safe_reply
-
-                if emitted_reply:
-                    # Emit in bounded SSE chunks to preserve streaming client semantics
-                    step = 64
-                    for idx in range(0, len(emitted_reply), step):
+                if stream_dlp is not None:
+                    tail = stream_dlp.flush()
+                    if should_restore:
+                        tail = restorer.push(tail) + restorer.flush()
+                    if tail:
                         yield _format_sse_chunk(
-                            completion_id,
-                            created_ts,
-                            stream_model,
-                            content=emitted_reply[idx : idx + step],
+                            completion_id, created_ts, stream_model, content=tail
                         )
+                else:
+                    client_safe_reply = _apply_output_guardrails(
+                        raw_reply,
+                        redactor=redactor,
+                        redact_pii=redact_pii,
+                        vault=vault,
+                        warnings=[],
+                        strip_all_pii_for_cache=False,
+                    )
+                    if should_restore:
+                        emitted_reply = restorer.push(client_safe_reply) + restorer.flush()
+                    else:
+                        emitted_reply = client_safe_reply
+
+                    if emitted_reply:
+                        step = 64
+                        for idx in range(0, len(emitted_reply), step):
+                            yield _format_sse_chunk(
+                                completion_id,
+                                created_ts,
+                                stream_model,
+                                content=emitted_reply[idx : idx + step],
+                            )
 
                 p_tok = estimate_messages_tokens(redacted_messages)
                 c_tok = estimate_tokens(cache_safe_reply)
@@ -1318,6 +1413,9 @@ def create_app(
                     temperature=payload.temperature,
                     max_tokens=effective_max_tokens,
                     coalesce_key=coalesce_key,
+                    tools=payload.tools,
+                    tool_choice=payload.tool_choice,
+                    response_format=payload.response_format,
                 )
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                 safe_detail = _format_safe_provider_error(exc)
@@ -1476,6 +1574,11 @@ def create_app(
     @app.delete("/v1/cache", response_model=CacheClearResponse, tags=["Semantic Cache"])
     async def clear_cache() -> CacheClearResponse:
         cleared = cache.clear()
+        if cache_invalidator is not None:
+            try:
+                await cache_invalidator.publish(None)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to publish cache invalidation: %s", type(exc).__name__)
         return CacheClearResponse(cleared_entries=cleared)
 
     @app.post(

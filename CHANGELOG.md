@@ -2,6 +2,15 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [2.1.0] - 2026-12-26 (`update`)
+
+### Full Runtime Wiring, Distributed Multi-Worker, Multimodal/Tools & PyPI/GHCR Release
+- **Runtime AES-256-GCM Encryption At-Rest (`cache.py`, `telemetry.py`, `api.py`):** Wired `EnvelopeCipher` directly into `SemanticCache` (`prompt_text`, `response_text`, `blind_index`, `enc_version=1`) and `TelemetryStore` (`redacted_prompt_preview`, `enc_version=1`) so every live write is encrypted at rest when `SENTINEL_MASTER_KEY` is set while seamlessly reading legacy plaintext rows.
+- **Real-Time Low-TTFT Streaming DLP (`stream_dlp.py`, `api.py`):** Wired `SlidingWindowDLP` (`window=64`) directly into `_live_sse_stream()` so live SSE chunks stream immediately while redacting raw PII and neutralizing Markdown/HTML image exfiltration across chunk boundaries.
+- **Cross-Worker Redis Rate Limiting & Cache Invalidation (`telemetry.py`, `api.py`):** Added `RedisSlidingWindowRateLimiter` (atomic `INCR` + `EXPIRE` with automatic local fallback) and wired `CacheInvalidator` into FastAPI `lifespan` + `DELETE /v1/cache` when `SENTINEL_REDIS_URL` is configured.
+- **Multimodal Vision Input, Tool Forwarding & CPU ONNX L2 (`schemas.py`, `providers.py`, `l2_classifier.py`, `config.py`):** Added OpenAI multimodal content-array support (`[{"type": "text"}, {"type": "image_url"}]`), forwarded `tools`, `tool_choice`, and `response_format` to OpenAI/Ollama/Gemini adapters, and added `OnnxPromptGuardBackend` (`SENTINEL_L2_BACKEND=onnx`, `pip install "sentinel-llm-gateway[onnx]"`).
+- **Load/Chaos Benchmarks, Web UI Tenant Panel & PyPI/GHCR Publishing (`eval/run_load_test.py`, `eval/k6_load_test.js`, `static/index.html`, `.github/workflows/release.yml`):** Added async concurrent load/chaos test + k6 script, added the **Tenants & Enterprise** admin tab to the Web UI (with live `enterprise_features` badges from `/health`), validated `deploy/docker-compose.multiworker.yml` in CI, and added automated PyPI Trusted Publishing & GHCR Docker image release workflow.
+
 ## [2.0.0] - 2026-12-26 (`update`)
 
 ### Enterprise Architecture Release (6 New Modules + Multi-Worker Stack)

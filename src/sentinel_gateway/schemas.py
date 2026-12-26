@@ -9,11 +9,27 @@ from pydantic import BaseModel, Field
 from sentinel_gateway.config import PolicyMode, ProviderName
 
 
+def extract_text_content(content: str | list[dict[str, Any]]) -> str:
+    """Extract plain text from either a string or OpenAI multimodal content array."""
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "text":
+            txt = item.get("text")
+            if isinstance(txt, str):
+                parts.append(txt)
+    return "\n".join(parts)
+
+
 class ChatMessage(BaseModel):
-    """Single OpenAI-compatible chat message."""
+    """Single OpenAI-compatible chat message (text or multimodal content array)."""
 
     role: Literal["system", "user", "assistant", "tool"]
-    content: str = Field(..., max_length=100_000)
+    content: str | list[dict[str, Any]] = Field(...)
+
+    def text_content(self) -> str:
+        return extract_text_content(self.content)
 
 
 class SentinelOptions(BaseModel):
@@ -188,6 +204,7 @@ class HealthResponse(BaseModel):
     cache_entries: int
     uupdp_catalog_installed: bool = False
     uupdp_catalog_version: str | None = None
+    enterprise_features: dict[str, Any] = Field(default_factory=dict)
 
 
 class UUPDPAssessRequest(BaseModel):

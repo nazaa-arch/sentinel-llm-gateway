@@ -39,19 +39,23 @@ jobs:
       - name: Run unit and API integration tests
         run: pytest -v
 
-      - name: Run guardrail, PII, semantic cache, and OOD stress benchmarks
+      - name: Run guardrail, PII, semantic cache, OOD stress, and load benchmarks
         run: |
           python eval/run_eval.py
           python eval/run_ood_eval.py
           python eval/run_perf_benchmark.py
+          python eval/run_load_test.py --requests 60 --concurrency 8
 
       - name: Audit Python dependencies for known CVEs
         run: |
           pip install --quiet pip-audit
           pip-audit --skip-editable --progress-spinner off
 
-      - name: Validate Docker Compose syntax
-        run: docker compose config -q
+      - name: Validate Docker Compose syntax (single-node & multi-worker)
+        run: |
+          docker compose config -q
+          SENTINEL_API_KEY=ci SENTINEL_ADMIN_API_KEY=ci SENTINEL_MASTER_KEY=ci PG_PASSWORD=ci \
+            docker compose -f deploy/docker-compose.multiworker.yml config -q
 
       - name: Verify packaged UI asset and app startup smoke check
         run: |

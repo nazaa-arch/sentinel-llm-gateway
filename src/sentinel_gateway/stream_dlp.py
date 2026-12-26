@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from sentinel_gateway.pii import PIIRedactor, PIIVault
 
-_PLACEHOLDER_RE = re.compile(r"<[A-Z_]+_\d+>|\[REDACTED_OUTPUT_[A-Z_]+\]")
+_PLACEHOLDER_RE = re.compile(
+    r"<[A-Z_]+_\d+>|\[REDACTED_OUTPUT_[A-Z_]+\]|\[BLOCKED_(?:MARKDOWN|HTML)_IMAGE\]"
+)
 _DEFAULT_ENTITY_LEN: dict[str, int] = {
     "NIK": 16,
     "PHONE": 12,
@@ -35,12 +38,14 @@ class SlidingWindowDLP:
         *,
         vault: PIIVault | None = None,
         window: int = 48,
+        transform_fn: Callable[[str], str] | None = None,
     ) -> None:
         if window < 24:
             raise ValueError("SlidingWindowDLP window must be >= 24 characters.")
         self.redactor = redactor or PIIRedactor()
         self.vault = vault
         self.window = window
+        self.transform_fn = transform_fn
         self._buf = ""
         self.redacted_count = 0
 
@@ -65,6 +70,9 @@ class SlidingWindowDLP:
         return max(0, total)
 
     def _mask_buffer(self, text: str) -> tuple[str, int, dict[str, int]]:
+        if self.transform_fn is not None:
+            masked = self.transform_fn(text)
+            return masked, (1 if masked != text else 0), self._placeholder_lengths()
         res = self.redactor.redact(text, vault=self.vault)
         lengths = {e.placeholder: len(e.value) for e in res.entities}
         lengths.update(self._placeholder_lengths())
@@ -89,8 +97,11 @@ class SlidingWindowDLP:
                 cut = m.end()
 
         prefix = masked[:cut]
-        consumed_raw = min(len(self._buf), self._orig_len(prefix, ph_lengths))
-        self._buf = self._buf[consumed_raw:]
+        if self.transform_fn is not None:
+            self._buf = masked[cut:]
+        else:
+            consumed_raw = min(len(self._buf), self._orig_len(prefix, ph_lengths))
+            self._buf = self._buf[consumed_raw:]
         self.redacted_count += count
         return prefix
 
