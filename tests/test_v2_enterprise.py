@@ -203,8 +203,7 @@ def test_sqlite_encryption_migration_idempotency(tmp_path: Path) -> None:
             "--verify",
             "--backup-dir",
             str(backup_dir),
-            "--master-key",
-            master_key,
+            f"--master-key={master_key}",
         ]
     )
     assert rc1 == 0
