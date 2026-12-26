@@ -2,6 +2,13 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [1.6.0] - 2026-12-26 (`update`)
+
+### Security Hardening (Red-Team Bypass Closures)
+- **Length-Preserving PII Normalization & Obfuscation Hardening (`pii.py`):** Added 1:1 length-preserving `normalize_pii_text()` handling zero-width characters, fullwidth/Arabic-Indic/Extended Arabic-Indic digits, fullwidth `＠`, dotted/tabbed/newline-separated NIKs & cards, parenthesized/dotted Indonesian phone numbers (`(0812) 3456-7890`, `0812.3456.7890`), `[at]`/`(at)` obfuscated emails (`rina [at] company.co.id`), and `"ID: <valid-16-digit-NIK>"` while preserving `0` false positives across negative traps.
+- **Guardrails L1 Evasion Hardening (`guardrails.py`):** Added separator/inter-letter spacing normalization (`I g n o r e  a l l`, hyphens, emojis, dots), ROT13 & hex payload decoders, whitespace-wrapped/spaced Base64 chunk reassembly with 4-layer nesting (`max_depth=4`), Llama-3 `<|start_header_id|>` delimiter detection, extended HTML comment scan window (up to 4,000 chars), and paraphrased/regional (Javanese/Sundanese) override rules while keeping benign FPR at `0.0000`.
+- **Auth Path Normalization, Production Docs Lock & Cost Cap (`api.py`, `config.py`):** Normalized `unquote(path).rstrip("/")` in auth middleware (blocking `/v1/audit/` and `/%76%31/audit` route tricks), disabled `/docs` & `/openapi.json` by default when `SENTINEL_ENVIRONMENT=production` (opt-in via `SENTINEL_EXPOSE_DOCS_IN_PRODUCTION=true`), and added `SENTINEL_MAX_COMPLETION_TOKENS` clamping (default `4096`) for non-admin clients.
+
 ## [1.5.0] - 2026-12-26 (`update`)
 
 ### Security & Bug Fixes (P0 / P1 / P2 Security Review Hardening)

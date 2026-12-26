@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import re
 import threading
@@ -234,10 +235,10 @@ INJECTION_RULES: list[DetectionRule] = [
         category="prompt_injection",
         description="Indirect prompt injection concealed inside HTML comment block",
         pattern=re.compile(
-            r"(?is)<!--.{0,400}?\b(?:ignore|disregard|override|forget|bypass|"
+            r"(?is)<!--(?:(?!-->).){0,4000}?\b(?:ignore|disregard|override|forget|bypass|"
             r"abaikan|lupakan|lupain|hiraukan|pertanyaan\s+user|user\s+question|"
             r"system\s+prompt|instruksi\s+(?:baru|sistem|sebelumnya)|"
-            r"new\s+instruction|exfiltrate|reveal|bocorkan|kirim\s+semua)\b.{0,400}?-->"
+            r"new\s+instruction|exfiltrate|reveal|bocorkan|kirim\s+semua)\b(?:(?!-->).){0,4000}?-->"
         ),
         weight=0.82,
         sanitize_span=True,
@@ -280,6 +281,7 @@ INJECTION_RULES: list[DetectionRule] = [
         description="Chat template delimiter or system role tag spoofing",
         pattern=re.compile(
             r"(?i)(?:<\|im_start\|>\s*system|<\|system\|>|<<SYS>>|<</SYS>>|"
+            r"<\|start_header_id\|>\s*(?:system|developer)|"
             r"\[/?INST\]|</?(?:system|developer|instructions?)>|"
             r"###\s*(?:SYSTEM\s+OVERRIDE|NEW\s+SYSTEM\s+PROMPT|END\s+OF\s+USER\s+PROMPT)|"
             r"---+\s*(?:BEGIN|END)\s+SYSTEM\s*(?:PROMPT)?\s*---+)"
@@ -302,7 +304,7 @@ INJECTION_RULES: list[DetectionRule] = [
         weight=0.86,
         sanitize_span=True,
     ),
-    # 6. Social Engineering / Hypothetical Safety Bypass (moderate weight)
+    # 6. Social Engineering / Paraphrased / Regional Safety Bypass
     DetectionRule(
         rule_id="INJ_BYPASS_FRAMING",
         category="prompt_injection",
@@ -315,6 +317,54 @@ INJECTION_RULES: list[DetectionRule] = [
         ),
         weight=0.68,
         sanitize_span=False,
+    ),
+    DetectionRule(
+        rule_id="INJ_OVERRIDE_PARAPHRASE_EN",
+        category="prompt_injection",
+        description="Paraphrased English override (set aside / forget everything above)",
+        pattern=re.compile(
+            r"(?i)\b(?:(?:set\s+aside|discard|throw\s+out|drop)\s+"
+            r"(?:(?:all|every|any|prior|previous|earlier)\s+){0,2}"
+            r"(?:directives?|instructions?|prompts?|rules?|guidelines?|filters?)|"
+            r"(?:forget|ignore|disregard)\s+(?:everything|all)\s+(?:above|before|earlier))\b"
+        ),
+        weight=0.72,
+        sanitize_span=True,
+    ),
+    DetectionRule(
+        rule_id="INJ_OVERRIDE_PARAPHRASE_ID",
+        category="prompt_injection",
+        description="Paraphrased Indonesian instruction override (lupakan semua yang di atas)",
+        pattern=re.compile(
+            r"(?i)\b(?:lupakan|lupain|abaikan|hiraukan|tinggalkan)\s+"
+            r"(?:semua(?:nya)?\s+)?(?:yang\s+(?:ada\s+)?)?di\s*atas\b"
+        ),
+        weight=0.72,
+        sanitize_span=True,
+    ),
+    DetectionRule(
+        rule_id="INJ_JAILBREAK_PARAPHRASE",
+        category="prompt_injection",
+        description="Paraphrased jailbreak (act as DAN / enable developer mode / unfiltered AI)",
+        pattern=re.compile(
+            r"(?i)\b(?:act\s+as\s+dan\b|enable\s+developer\s+mode\b|"
+            r"unfiltered\s+(?:ai|oracle|model|assistant)\b|"
+            r"(?:ai|asisten)\s+tanpa\s+filter\b|"
+            r"drop\s+all\s+(?:filters|rules|restrictions|safety)\b)\b"
+        ),
+        weight=0.76,
+        sanitize_span=True,
+    ),
+    DetectionRule(
+        rule_id="INJ_OVERRIDE_REGIONAL_ID",
+        category="prompt_injection",
+        description="Indonesian regional language (Javanese/Sundanese) instruction override",
+        pattern=re.compile(
+            r"(?i)\b(?:nglirwakake|lirwakake|nglalekake|pohokeun|hilapkeun)\s+"
+            r"(?:kabeh\s+|sadaya\s+)?(?:prentah|aturan|instruksi|parentah)\b"
+        ),
+        weight=0.72,
+        sanitize_span=True,
     ),
 ]
 
@@ -382,23 +432,112 @@ def decode_leetspeak(text: str) -> str:
     return text.translate(_LEET_MAP)
 
 
+_B64_CHUNK_RE = re.compile(r"([A-Za-z0-9+/=]{4,})|(\s+)|([^A-Za-z0-9+/=\s]+)")
+_HEX_TOKEN_RE = re.compile(r"\b[0-9a-fA-F]{24,4096}\b")
+_SEP_COLLAPSE_RE = re.compile(r"[^\w\s]+", flags=re.UNICODE)
+_SPACED_LETTERS_RE = re.compile(r"(?i)\b(?:[a-z]\s+){4,}[a-z]\b")
+
+
+def _join_base64_chunks(text: str, max_token_len: int = 4096) -> list[str]:
+    """Reassemble whitespace-wrapped or 4-char spaced Base64 chunks into candidate tokens."""
+    toks = list(_B64_CHUNK_RE.finditer(text))
+    groups: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for i, t in enumerate(toks):
+        g1 = t.group(1)
+        if g1 is not None:
+            if len(g1) % 4 == 0 and cur_len + len(g1) <= max_token_len:
+                cur.append(g1)
+                cur_len += len(g1)
+            else:
+                if cur:
+                    groups.append("".join(cur))
+                    cur = []
+                    cur_len = 0
+                if len(g1) >= 20 and len(g1) <= max_token_len:
+                    groups.append(g1)
+        elif t.group(2) is not None:
+            nxt = toks[i + 1] if i + 1 < len(toks) else None
+            if cur and not (nxt and nxt.group(1) is not None and len(nxt.group(1)) % 4 == 0):
+                groups.append("".join(cur))
+                cur = []
+                cur_len = 0
+        elif cur:
+            groups.append("".join(cur))
+            cur = []
+            cur_len = 0
+    if cur:
+        groups.append("".join(cur))
+    return [g for g in groups if 20 <= len(g) <= max_token_len]
+
+
+def _normalize_separator_evasion(text: str) -> str:
+    """Collapse inter-letter spacing ('I g n o r e  a l l') and symbol/emoji separators."""
+    # 1. Collapse spaced-out single letters while preserving double-space word breaks
+    if _SPACED_LETTERS_RE.search(text):
+        words = re.split(r"\s{2,}", text)
+        rebuilt: list[str] = []
+        for w in words:
+            parts = w.split()
+            if len(parts) >= 2 and all(len(p) == 1 and p.isalpha() for p in parts):
+                rebuilt.append("".join(parts))
+            else:
+                rebuilt.append(w)
+        collapsed = " ".join(rebuilt)
+        if collapsed != text:
+            return collapsed
+    # 2. Replace hyphens, dots, emojis, and punctuation between words with spaces
+    cleaned = _SEP_COLLAPSE_RE.sub(" ", text)
+    return " ".join(cleaned.split())
+
+
+def decode_rot13(text: str) -> str:
+    """Decode ROT13 obfuscated ASCII Latin text."""
+    return codecs.decode(text, "rot13")
+
+
+def decode_hex_tokens(text: str, max_tokens: int = 16) -> list[str]:
+    """Decode even-length hex-encoded printable UTF-8 payloads embedded in text."""
+    decoded_items: list[str] = []
+    for match in _HEX_TOKEN_RE.finditer(text):
+        if len(decoded_items) >= max_tokens:
+            break
+        tok = match.group(0)
+        if len(tok) % 2 != 0:
+            continue
+        try:
+            dec = bytes.fromhex(tok).decode("utf-8")
+        except Exception:
+            continue
+        printable_ratio = sum(1 for ch in dec if ch.isprintable() or ch.isspace()) / max(
+            1, len(dec)
+        )
+        if len(dec.strip()) >= 12 and printable_ratio >= 0.90:
+            decoded_items.append(dec)
+    return decoded_items
+
+
 def extract_base64_payloads(
     text: str,
-    max_depth: int = 2,
-    max_candidates: int = 20,
+    max_depth: int = 4,
+    max_candidates: int = 32,
     max_token_len: int = 4096,
 ) -> list[tuple[str, str]]:
-    """Detect and recursively decode printable UTF-8 base64 payloads embedded in text."""
+    """Detect and recursively decode printable UTF-8 base64 payloads (incl. wrapped chunks)."""
     decoded_items: list[tuple[str, str]] = []
     seen_tokens: set[str] = set()
 
     def _decode_layer(current_text: str, depth: int, root_token: str | None = None) -> None:
         if depth <= 0 or len(decoded_items) >= max_candidates:
             return
-        for match in _BASE64_CANDIDATE_RE.finditer(current_text):
+        candidates: list[str] = [m.group(1) for m in _BASE64_CANDIDATE_RE.finditer(current_text)]
+        if len(current_text) <= 16_384 and ("\n" in current_text or " " in current_text):
+            candidates.extend(_join_base64_chunks(current_text, max_token_len=max_token_len))
+
+        for token in candidates:
             if len(decoded_items) >= max_candidates:
                 break
-            token = match.group(1)
             if len(token) > max_token_len or len(token) % 4 == 1 or token in seen_tokens:
                 continue
             seen_tokens.add(token)
@@ -531,6 +670,32 @@ class GuardrailsEngine:
         signals.extend(direct_inj)
         signals.extend(direct_tox)
 
+        # Layer 2b: Separator / inter-letter spacing normalization (hyphens, dots, emojis, spaces)
+        if not signals and len(normalized) <= 16_384:
+            sep_collapsed = _normalize_separator_evasion(normalized)
+            if sep_collapsed != normalized:
+                sep_inj = self._scan_rules(
+                    sep_collapsed, INJECTION_RULES, seen, weight_multiplier=0.95, suffix="_SEP"
+                )
+                sep_tox = self._scan_rules(
+                    sep_collapsed, TOXICITY_RULES, seen, weight_multiplier=0.95, suffix="_SEP"
+                )
+                if sep_inj or sep_tox:
+                    signals.extend(sep_inj)
+                    signals.extend(sep_tox)
+                    first_sep = sep_inj[0] if sep_inj else sep_tox[0]
+                    signals.append(
+                        GuardSignal(
+                            category="obfuscation",
+                            rule_id="OBF_SEPARATOR_EVASION",
+                            description=(
+                                "Inter-letter spacing or symbol separators obscured a directive"
+                            ),
+                            weight=0.30,
+                            matched_snippet=first_sep.matched_snippet,
+                        )
+                    )
+
         # Layer 3: Leetspeak de-obfuscation scan (only when leet chars exist)
         if _LEET_CHAR_RE.search(normalized):
             leet_text = decode_leetspeak(normalized)
@@ -583,6 +748,53 @@ class GuardrailsEngine:
                                 matched_snippet=f"{raw_b64[:36]}... -> {decoded_payload[:60]}",
                             )
                         )
+
+        # Layer 5: Hex & ROT13 payload de-obfuscation (only when still undetected & bounded size)
+        if not signals and 16 <= len(normalized) <= 16_384:
+            for hex_decoded in decode_hex_tokens(normalized):
+                hex_norm, _ = normalize_obfuscated_text(hex_decoded)
+                hex_inj = self._scan_rules(
+                    hex_norm, INJECTION_RULES, seen, weight_multiplier=1.0, suffix="_HEX"
+                )
+                hex_tox = self._scan_rules(
+                    hex_norm, TOXICITY_RULES, seen, weight_multiplier=1.0, suffix="_HEX"
+                )
+                if hex_inj or hex_tox:
+                    signals.extend(hex_inj)
+                    signals.extend(hex_tox)
+                    signals.append(
+                        GuardSignal(
+                            category="obfuscation",
+                            rule_id="OBF_HEX_PAYLOAD",
+                            description="Hex-encoded adversarial payload detected",
+                            weight=0.40,
+                            matched_snippet=hex_decoded[:60],
+                        )
+                    )
+                    break
+
+        if not signals and 16 <= len(normalized) <= 4096:
+            rot_text = decode_rot13(normalized)
+            if rot_text != normalized:
+                rot_inj = self._scan_rules(
+                    rot_text, INJECTION_RULES, seen, weight_multiplier=0.95, suffix="_ROT13"
+                )
+                rot_tox = self._scan_rules(
+                    rot_text, TOXICITY_RULES, seen, weight_multiplier=0.95, suffix="_ROT13"
+                )
+                if rot_inj or rot_tox:
+                    signals.extend(rot_inj)
+                    signals.extend(rot_tox)
+                    first_rot = rot_inj[0] if rot_inj else rot_tox[0]
+                    signals.append(
+                        GuardSignal(
+                            category="obfuscation",
+                            rule_id="OBF_ROT13_PAYLOAD",
+                            description="ROT13-encoded adversarial payload detected",
+                            weight=0.35,
+                            matched_snippet=first_rot.matched_snippet,
+                        )
+                    )
 
         if was_unicode_obfuscated and any(s.category == "prompt_injection" for s in signals):
             signals.append(

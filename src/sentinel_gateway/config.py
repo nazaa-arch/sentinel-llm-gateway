@@ -78,9 +78,11 @@ class Settings(BaseModel):
     db_path: str = "data/sentinel_gateway.db"
     rate_limit_rpm: int = Field(default=120, ge=1)
     max_request_bytes: int = Field(default=524_288, ge=1024)
+    max_completion_tokens: int = Field(default=4096, ge=1, le=16384)
     api_key: str | None = None
     admin_api_key: str | None = None
     allow_insecure_dev: bool = False
+    expose_docs_in_production: bool = False
     cors_origins: str = ""
 
     @classmethod

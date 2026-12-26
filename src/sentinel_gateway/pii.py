@@ -65,10 +65,33 @@ _DAYS_IN_MONTH: dict[int, int] = {
 
 # Fast character-class pre-filter: every numeric PII type (PHONE, BANK, CARD, NPWP, NIK)
 # contains >=10 digits, so prompts without a 6+ digit span can skip all 6 numeric regexes.
-_DIGIT_SPAN_PREFILTER_RE = re.compile(r"\d[\d .\-]{6,}\d")
+_DIGIT_SPAN_PREFILTER_RE = re.compile(r"\d[\d .\-()/\n\t]{6,}\d")
+
+# Length-preserving PII normalizer (1 char -> 1 char, keeping original spans exact)
+_PII_ZW_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
+_PII_DIGIT_TRANS = str.maketrans(
+    {
+        **{0xFF10 + i: str(i) for i in range(10)},  # Fullwidth ０-９
+        **{0x0660 + i: str(i) for i in range(10)},  # Arabic-Indic ٠-٩
+        **{0x06F0 + i: str(i) for i in range(10)},  # Extended Arabic-Indic ۰-۹
+        0xFF20: "@",  # Fullwidth ＠
+    }
+)
+_PII_SEP_ADJ_DIGIT_RE = re.compile(r"(?:(?<=\d)[.\-()/\n\t])|(?:[.\-()/\n\t](?=\d))")
+
+
+def normalize_pii_text(text: str) -> tuple[str, str]:
+    """Return ``(digit_norm, sep_norm)``, both strictly length-preserving vs ``text``."""
+    digit_norm = text if text.isascii() else _PII_ZW_RE.sub(" ", text).translate(_PII_DIGIT_TRANS)
+    sep_norm = _PII_SEP_ADJ_DIGIT_RE.sub(" ", digit_norm)
+    return digit_norm, sep_norm
+
 
 # Compiled detection patterns
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_OBFUSCATED_RE = re.compile(
+    r"(?i)\b[A-Za-z0-9._%+-]+\s?(?:\[at\]|\(at\))\s?[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
 _NPWP_FORMATTED_RE = re.compile(r"(?<!\d)\d{2}\.\d{3}\.\d{3}\.\d-\d{3}\.\d{3}(?!\d)")
 _NPWP_CONTEXT_16_RE = re.compile(
     r"(?i)\bnpwp(?:\s*(?:no|nomor|:|#|-))*\s*(\d{15,16})\b"
@@ -82,7 +105,7 @@ _NIK_CANDIDATE_RE = re.compile(
     r")(?![\dA-Za-z])"
 )
 _ID_PHONE_RE = re.compile(
-    r"(?<![\dA-Za-z])(?:\+62|62|0)[\s\-]?8[1-9]\d(?:[\s\-]?\d){6,10}(?!\d)"
+    r"(?<![\dA-Za-z])(?:\+62|62|0)[\s\-]?8[1-9]\d(?:[\s\-]*\d){6,10}(?!\d)"
 )
 _BANK_CONTEXT_RE = re.compile(
     r"(?i)(?:\b(?:no\.?\s*rek(?:ening)?|norek|rekening|bank\s+account|account\s*(?:no|number|#)?|"
@@ -100,7 +123,7 @@ _NIK_CONTEXT_RE = re.compile(
     r"(?i)\b(?:nik|ktp|e-?ktp|kartu\s+tanda\s+penduduk|nomor\s+induk|identitas)\b"
 )
 _NON_PII_PREFIX_RE = re.compile(
-    r"(?i)\b(?:ord|order|inv|invoice|trx|txn|ref|sku|po|ticket|id|rp|idr|usd)\s*[:#\-]?\s*$"
+    r"(?i)\b(?:ord|order(?:\s+id)?|inv|invoice|trx|txn|ref|sku|po|ticket|rp|idr|usd)\s*[:#\-]?\s*$"
 )
 
 
@@ -384,72 +407,91 @@ class PIIRedactor:
     """Indonesian and global PII detector and reversible redactor."""
 
     def detect_candidates(self, text: str) -> list[_CandidateSpan]:
-        """Collect validated PII candidate spans using fast character-class pre-filters."""
+        """Collect validated PII candidate spans using length-preserving normalization."""
         if not text:
             return []
 
-        has_at = "@" in text
-        has_digits = bool(_DIGIT_SPAN_PREFILTER_RE.search(text))
-        if not has_at and not has_digits:
+        digit_norm, sep_norm = normalize_pii_text(text)
+        has_at = "@" in digit_norm
+        lower_norm = digit_norm.lower()
+        has_obf_at = ("[at]" in lower_norm) or ("(at)" in lower_norm)
+        has_digits = bool(_DIGIT_SPAN_PREFILTER_RE.search(sep_norm))
+        if not has_at and not has_obf_at and not has_digits:
             return []
 
         candidates: list[_CandidateSpan] = []
 
-        # 1. Email addresses (highest priority to prevent @mention collisions)
+        # 1. Email addresses (including fullwidth @ and [at]/(at) obfuscation)
         if has_at:
-            for match in _EMAIL_RE.finditer(text):
+            for match in _EMAIL_RE.finditer(digit_norm):
                 candidates.append(
                     _CandidateSpan(
                         entity_type="EMAIL",
                         start=match.start(),
                         end=match.end(),
-                        value=match.group(0),
+                        value=text[match.start() : match.end()],
                         priority=100,
                         confidence=0.98,
                         metadata={"domain": match.group(0).split("@", 1)[1].lower()},
                     )
                 )
+        if has_obf_at:
+            for match in _EMAIL_OBFUSCATED_RE.finditer(digit_norm):
+                raw_obf = text[match.start() : match.end()]
+                domain = re.split(r"(?i)\[at\]|\(at\)", match.group(0), maxsplit=1)[-1].strip()
+                candidates.append(
+                    _CandidateSpan(
+                        entity_type="EMAIL",
+                        start=match.start(),
+                        end=match.end(),
+                        value=raw_obf,
+                        priority=99,
+                        confidence=0.95,
+                        metadata={"domain": domain.lower(), "obfuscated": True},
+                    )
+                )
 
         if has_digits:
             # 2. Indonesian NPWP (formatted 15-digit & keyword-anchored 15/16-digit)
-            for match in _NPWP_FORMATTED_RE.finditer(text):
+            for match in _NPWP_FORMATTED_RE.finditer(digit_norm):
                 candidates.append(
                     _CandidateSpan(
                         entity_type="NPWP",
                         start=match.start(),
                         end=match.end(),
-                        value=match.group(0),
+                        value=text[match.start() : match.end()],
                         priority=95,
                         confidence=0.99,
                         metadata={"format": "15-digit-formatted"},
                     )
                 )
-            for match in _NPWP_CONTEXT_16_RE.finditer(text):
+            for match in _NPWP_CONTEXT_16_RE.finditer(sep_norm):
                 digits = match.group(1)
                 candidates.append(
                     _CandidateSpan(
                         entity_type="NPWP",
                         start=match.start(1),
                         end=match.end(1),
-                        value=digits,
+                        value=text[match.start(1) : match.end(1)],
                         priority=94,
                         confidence=0.95,
                         metadata={"format": f"{len(digits)}-digit-contextual"},
                     )
                 )
 
-            # 3. Credit cards (Luhn-validated + valid BIN prefix)
-            for match in _CARD_CANDIDATE_RE.finditer(text):
-                raw = match.group(0).strip(" -")
+            # 3. Credit cards (Luhn-validated + valid BIN prefix; handles dots/newlines/spaces)
+            for match in _CARD_CANDIDATE_RE.finditer(sep_norm):
+                raw_norm = match.group(0).strip(" -")
                 start = match.start() + (len(match.group(0)) - len(match.group(0).lstrip(" -")))
-                end = start + len(raw)
-                digits = re.sub(r"\D", "", raw)
+                end = start + len(raw_norm)
+                raw = text[start:end]
+                digits = re.sub(r"\D", "", raw_norm)
                 network = identify_card_network(digits)
                 if network is None or not luhn_check(digits):
                     continue
 
-                prefix_window = text[max(0, start - 32) : start]
-                is_formatted = (" " in raw) or ("-" in raw)
+                prefix_window = digit_norm[max(0, start - 32) : start]
+                is_formatted = any(ch in raw for ch in (" ", "-", ".", "\n", "\t"))
                 has_card_context = bool(_CARD_CONTEXT_RE.search(prefix_window))
                 if (
                     not is_formatted
@@ -476,19 +518,21 @@ class PIIRedactor:
                     )
                 )
 
-            # 4. Indonesian 16-digit NIK (contiguous, spaced, or hyphenated)
-            for match in _NIK_CANDIDATE_RE.finditer(text):
-                raw_nik = match.group(1)
-                digits = re.sub(r"\D", "", raw_nik)
+            # 4. Indonesian 16-digit NIK (contiguous, spaced, dotted, tabbed, newline, unicode)
+            for match in _NIK_CANDIDATE_RE.finditer(sep_norm):
                 start, end = match.start(1), match.end(1)
-                prefix_window = text[max(0, start - 24) : start]
+                raw_nik = text[start:end]
+                digits = re.sub(r"\D", "", match.group(1))
+                prefix_window = digit_norm[max(0, start - 24) : start]
                 if _NON_PII_PREFIX_RE.search(prefix_window):
                     continue
                 is_valid, meta = validate_indonesian_nik(digits)
                 if not is_valid:
                     continue
 
-                has_nik_context = bool(_NIK_CONTEXT_RE.search(text[max(0, start - 32) : start]))
+                has_nik_context = bool(
+                    _NIK_CONTEXT_RE.search(digit_norm[max(0, start - 32) : start])
+                )
                 candidates.append(
                     _CandidateSpan(
                         entity_type="NIK",
@@ -501,22 +545,25 @@ class PIIRedactor:
                     )
                 )
 
-            # 5. Indonesian mobile phone numbers (+628..., 628..., 08...)
-            for match in _ID_PHONE_RE.finditer(text):
-                raw = match.group(0).strip()
-                digits = re.sub(r"\D", "", raw)
+            # 5. Indonesian mobile phone numbers (+628..., 628..., 08..., dotted, parenthesized)
+            for match in _ID_PHONE_RE.finditer(sep_norm):
+                raw_norm = match.group(0).strip()
+                start = match.start() + (len(match.group(0)) - len(match.group(0).lstrip()))
+                end = start + len(raw_norm)
+                raw = text[start:end]
+                digits = re.sub(r"\D", "", raw_norm)
                 normalized_len = len(digits) - 1 if digits.startswith("62") else len(digits)
                 if not (10 <= normalized_len <= 14):
                     continue
-                prefix_window = text[max(0, match.start() - 16) : match.start()]
+                prefix_window = digit_norm[max(0, start - 16) : start]
                 if _NON_PII_PREFIX_RE.search(prefix_window):
                     continue
 
                 candidates.append(
                     _CandidateSpan(
                         entity_type="PHONE",
-                        start=match.start(),
-                        end=match.end(),
+                        start=start,
+                        end=end,
                         value=raw,
                         priority=85,
                         confidence=0.95,
@@ -525,19 +572,20 @@ class PIIRedactor:
                 )
 
             # 6. Indonesian / international bank account numbers (context-anchored)
-            for match in _BANK_CONTEXT_RE.finditer(text):
-                raw = match.group(1).strip()
-                digits = re.sub(r"\D", "", raw)
+            for match in _BANK_CONTEXT_RE.finditer(sep_norm):
+                start, end = match.start(1), match.end(1)
+                raw = text[start:end].strip()
+                digits = re.sub(r"\D", "", match.group(1))
                 if not (10 <= len(digits) <= 16):
                     continue
-                bank_prefix = text[max(0, match.start(1) - 16) : match.start(1)]
+                bank_prefix = digit_norm[max(0, start - 16) : start]
                 if _NON_PII_PREFIX_RE.search(bank_prefix):
                     continue
                 candidates.append(
                     _CandidateSpan(
                         entity_type="BANK_ACCOUNT",
-                        start=match.start(1),
-                        end=match.end(1),
+                        start=start,
+                        end=end,
                         value=raw,
                         priority=80,
                         confidence=0.90,
@@ -547,13 +595,13 @@ class PIIRedactor:
 
         # 7. @mentions (lower priority than email)
         if has_at:
-            for match in _MENTION_RE.finditer(text):
+            for match in _MENTION_RE.finditer(digit_norm):
                 candidates.append(
                     _CandidateSpan(
                         entity_type="MENTION",
                         start=match.start(1),
                         end=match.end(1),
-                        value=match.group(1),
+                        value=text[match.start(1) : match.end(1)],
                         priority=70,
                         confidence=0.88,
                         metadata={},

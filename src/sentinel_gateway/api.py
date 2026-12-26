@@ -13,6 +13,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import unquote
 
 import httpx
 from fastapi import FastAPI, Query, Request, Response
@@ -267,6 +268,7 @@ def create_app(
             cache.close()
             telemetry.close()
 
+    hide_docs = cfg.environment.lower() == "production" and not cfg.expose_docs_in_production
     app = FastAPI(
         title=cfg.app_name,
         version=__version__,
@@ -274,6 +276,9 @@ def create_app(
             "OpenAI-compatible AI Guardrails, Indonesian & Global PII Redaction, "
             "Semantic Cache, and Observability Gateway."
         ),
+        docs_url=None if hide_docs else "/docs",
+        redoc_url=None if hide_docs else "/redoc",
+        openapi_url=None if hide_docs else "/openapi.json",
         lifespan=lifespan,
     )
 
@@ -345,7 +350,7 @@ def create_app(
             request: Request,
             call_next: Callable[[Request], Awaitable[Response]],
         ) -> Response:
-            path = request.url.path
+            path = unquote(request.url.path).rstrip("/") or "/"
             if request.method == "OPTIONS" or not (
                 path.startswith("/v1/") or path == "/metrics"
             ):
@@ -738,6 +743,16 @@ def create_app(
         resolved_provider, resolved_model = router.resolve_provider_and_model(
             req_provider, payload.model
         )
+        effective_max_tokens = payload.max_tokens
+        if (
+            not is_admin
+            and effective_max_tokens is not None
+            and effective_max_tokens > cfg.max_completion_tokens
+        ):
+            effective_max_tokens = cfg.max_completion_tokens
+            policy_warnings.append(
+                f"Client max_tokens clamped to server cap ({cfg.max_completion_tokens})."
+            )
 
         # 2. Extract user and tool prompt text for guardrail analysis
         inspected_msgs = [m for m in payload.messages if m.role in ("user", "tool")]
@@ -866,7 +881,7 @@ def create_app(
                 history_hash=history_hash,
                 provider_scope=resolved_provider,
                 temperature=payload.temperature,
-                max_tokens=payload.max_tokens,
+                max_tokens=effective_max_tokens,
                 pii_signature=pii_signature,
             )
             if can_use_cache
@@ -955,7 +970,7 @@ def create_app(
                         requested_provider=req_provider,
                         requested_model=payload.model,
                         temperature=payload.temperature,
-                        max_tokens=payload.max_tokens,
+                        max_tokens=effective_max_tokens,
                     )
                 )
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
@@ -1088,7 +1103,7 @@ def create_app(
                         history_hash=history_hash,
                         provider_scope=resolved_provider,
                         temperature=payload.temperature,
-                        max_tokens=payload.max_tokens,
+                        max_tokens=effective_max_tokens,
                         pii_signature=pii_signature,
                     )
 
@@ -1149,7 +1164,7 @@ def create_app(
             if can_use_cache:
                 raw_key = (
                     f"{resolved_provider}::{resolved_model}::{tenant_scope}::{history_hash}::"
-                    f"{payload.temperature}::{payload.max_tokens}::"
+                    f"{payload.temperature}::{effective_max_tokens}::"
                     f"{normalize_for_exact_hash(system_prompt)}::"
                     f"{normalize_for_exact_hash(cache_key_prompt)}"
                 )
@@ -1161,7 +1176,7 @@ def create_app(
                     requested_provider=req_provider,
                     requested_model=payload.model,
                     temperature=payload.temperature,
-                    max_tokens=payload.max_tokens,
+                    max_tokens=effective_max_tokens,
                     coalesce_key=coalesce_key,
                 )
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
@@ -1216,7 +1231,7 @@ def create_app(
                     history_hash=history_hash,
                     provider_scope=resolved_provider,
                     temperature=payload.temperature,
-                    max_tokens=payload.max_tokens,
+                    max_tokens=effective_max_tokens,
                     pii_signature=pii_signature,
                 )
 
