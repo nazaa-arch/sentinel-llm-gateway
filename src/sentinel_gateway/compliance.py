@@ -237,14 +237,16 @@ def assess_uupdp_posture(
     )
     normalized_role = role if role in ("pengendali", "prosesor") else "pengendali"
 
+    has_envelope_encryption = bool(cfg.master_key)
     observed_evidence: dict[str, Any] = {
         "pii_redaction_enabled": cfg.enable_pii_redaction,
+        "ner_pii_enabled": cfg.enable_ner_pii,
         "api_key_configured": bool(cfg.api_key),
         "admin_api_key_configured": bool(cfg.admin_api_key),
         "policy_mode": cfg.policy_mode,
         "cache_ttl_seconds": cfg.cache_ttl_seconds,
-        "sqlite_plaintext_storage": True,
-        "encryption_at_rest_verified": False,
+        "sqlite_plaintext_storage": not has_envelope_encryption,
+        "encryption_at_rest_verified": has_envelope_encryption,
         "data_residency_mode": cfg.data_residency,
         "cross_border_transfer_inferred": cross_border,
     }

@@ -406,6 +406,14 @@ class _CandidateSpan:
 class PIIRedactor:
     """Indonesian and global PII detector and reversible redactor."""
 
+    def __init__(self, *, enable_ner: bool = False) -> None:
+        self.enable_ner = enable_ner
+        self._ner = None
+        if enable_ner:
+            from sentinel_gateway.ner import RuleNERBackend
+
+            self._ner = RuleNERBackend()
+
     def detect_candidates(self, text: str) -> list[_CandidateSpan]:
         """Collect validated PII candidate spans using length-preserving normalization."""
         if not text:
@@ -416,7 +424,7 @@ class PIIRedactor:
         lower_norm = digit_norm.lower()
         has_obf_at = ("[at]" in lower_norm) or ("(at)" in lower_norm)
         has_digits = bool(_DIGIT_SPAN_PREFILTER_RE.search(sep_norm))
-        if not has_at and not has_obf_at and not has_digits:
+        if not has_at and not has_obf_at and not has_digits and not self.enable_ner:
             return []
 
         candidates: list[_CandidateSpan] = []
@@ -605,6 +613,21 @@ class PIIRedactor:
                         priority=70,
                         confidence=0.88,
                         metadata={},
+                    )
+                )
+
+        # 8. Optional unstructured NER (spelled digits, addresses, DOB, honorific names)
+        if self._ner is not None:
+            for ent in self._ner.extract(text):
+                candidates.append(
+                    _CandidateSpan(
+                        entity_type=ent.entity_type,
+                        start=ent.start,
+                        end=ent.end,
+                        value=ent.value,
+                        priority=75,
+                        confidence=ent.confidence,
+                        metadata=ent.metadata,
                     )
                 )
 

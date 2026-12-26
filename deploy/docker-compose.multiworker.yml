@@ -1,0 +1,81 @@
+name: sentinel-multiworker
+
+x-sentinel-env: &sentinel_env
+  SENTINEL_ENVIRONMENT: production
+  SENTINEL_API_KEY: ${SENTINEL_API_KEY:?SENTINEL_API_KEY is required}
+  SENTINEL_ADMIN_API_KEY: ${SENTINEL_ADMIN_API_KEY:?SENTINEL_ADMIN_API_KEY is required}
+  SENTINEL_MASTER_KEY: ${SENTINEL_MASTER_KEY:?SENTINEL_MASTER_KEY is required}
+  SENTINEL_REDIS_URL: redis://redis:6379/0
+  SENTINEL_POLICY_MODE: block
+  SENTINEL_ENABLE_PII_REDACTION: "true"
+  SENTINEL_ENABLE_NER_PII: "true"
+  SENTINEL_RATE_LIMIT_RPM: "120"
+  SENTINEL_L2_BACKEND: ollama
+  SENTINEL_L2_MODEL: llama3.1:8b
+  SENTINEL_L2_FAIL_CLOSED: "false"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?PG_PASSWORD is required}
+      POSTGRES_DB: sentinel
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinel"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  sentinel:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    environment: *sentinel_env
+    expose: ["8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready',timeout=2).status==200 else 1)\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      sentinel:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:

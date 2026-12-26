@@ -62,9 +62,13 @@ class Settings(BaseModel):
     injection_warn_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     toxicity_block_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
     enable_pii_redaction: bool = True
+    enable_ner_pii: bool = False
     restore_pii_by_default: bool = False
     allow_client_policy_downgrade: bool = False
     allow_client_provider_override: bool = False
+    l2_backend: Literal["none", "heuristic", "ollama"] = "none"
+    l2_model: str = "llama3.1:8b"
+    l2_fail_closed: bool = False
 
     # Semantic cache
     enable_semantic_cache: bool = True
@@ -74,8 +78,10 @@ class Settings(BaseModel):
     allow_shared_cache: bool = False
     cache_pii_prompts: bool = False
 
-    # Persistence, auth, CORS & rate limiting
+    # Persistence, encryption, auth, CORS & rate limiting
     db_path: str = "data/sentinel_gateway.db"
+    master_key: str | None = None
+    redis_url: str | None = None
     rate_limit_rpm: int = Field(default=120, ge=1)
     max_request_bytes: int = Field(default=524_288, ge=1024)
     max_completion_tokens: int = Field(default=4096, ge=1, le=16384)

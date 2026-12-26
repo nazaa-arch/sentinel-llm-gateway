@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sentinel-llm-gateway"
-version = "1.6.0"
-description = "OpenAI-compatible AI Guardrails, Indonesian/Global PII Redaction, UU PDP Compliance, Semantic Cache, and Observability Proxy."
+version = "2.0.0"
+description = "OpenAI-compatible AI Guardrails, Indonesian/Global PII Redaction, UU PDP Compliance, Semantic Cache, Multi-Tenant Budget, and Observability Proxy."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -24,10 +24,15 @@ dependencies = [
 uupdp = [
     "uupdp-mcp-skill>=1.1.0,<2.0.0",
 ]
+enterprise = [
+    "cryptography>=43.0.0",
+    "redis>=5.0.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
     "ruff>=0.6.0",
+    "cryptography>=43.0.0",
     "uupdp-mcp-skill>=1.1.0,<2.0.0",
 ]
 

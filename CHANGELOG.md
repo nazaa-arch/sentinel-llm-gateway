@@ -2,6 +2,16 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [2.0.0] - 2026-12-26 (`update`)
+
+### Enterprise Architecture Release (6 New Modules + Multi-Worker Stack)
+- **L2 Gray-Zone Classifier (`l2_classifier.py`, `api.py`, `config.py`):** Added `L2ClassifierGate` invoked strictly in the gray zone (`warn <= risk < block`) with `HeuristicL2Backend`, async `OllamaJudgeBackend`, hashed LRU cache, and a 3-failure / 30s circuit breaker (`SENTINEL_L2_BACKEND=none|heuristic|ollama`, `SENTINEL_L2_FAIL_CLOSED`).
+- **Unstructured Indonesian/English PII NER (`ner.py`, `pii.py`, `config.py`):** Added zero-dependency `RuleNERBackend` detecting Indonesian & English spelled-out digit runs (`min_run=8`, ignoring benign currency phrases like `"lima juta"`), RT/RW addresses, dates of birth, postal codes, and honorific-anchored person names (`Bapak`/`Ibu`/`a.n.`), opt-in via `SENTINEL_ENABLE_NER_PII=true`.
+- **Envelope AES-256-GCM Encryption At-Rest & Idempotent Migration (`storage.py`, `scripts/migrate_sqlite_to_encrypted.py`, `compliance.py`):** Added per-row random 256-bit DEK wrapped by `SENTINEL_MASTER_KEY` KEK with AAD binding, deterministic cross-worker HMAC-SHA256 `blind_index`, backward-compatible legacy plaintext reads, and an idempotent SQLite migration CLI (`--apply --verify` with automatic backups). Surfaces `encryption_at_rest_verified: True` in `/v1/compliance/uupdp` when `SENTINEL_MASTER_KEY` is configured.
+- **Multi-Tenant API Keys & Hard Monthly USD Budget Caps (`tenants.py`, `api.py`, `schemas.py`):** Added SQLite-backed salted PBKDF2-SHA256 tenant keys (`snt_...`), key rotation, immediate revocation, UTC `YYYY-MM` auto-resetting monthly spend tracking, pre-dispatch `HTTP 402` (`monthly_usd_cap_exceeded`) enforcement, and admin CRUD endpoints (`POST/GET /v1/admin/tenants`, `POST /v1/admin/tenants/{id}/rotate`, `DELETE /v1/admin/tenants/{id}`).
+- **OpenAI Tool-Calling Validation & Indirect Injection Guard (`tools.py`, `schemas.py`, `api.py`):** Added `tools`, `tool_choice`, and `response_format` support on `/v1/chat/completions` with 64-tool / 32 KB schema limits (`HTTP 400`), plus `inspect_tool_result()` scanning `role="tool"` payloads for indirect prompt injection and PII.
+- **Observability, Low-TTFT Sliding-Window DLP & Multi-Worker Stack (`observability.py`, `stream_dlp.py`, `cache_invalidate.py`, `deploy/`):** Added `X-Request-ID` correlation middleware, `StructuredJSONFormatter`, native Prometheus `LatencyHistogram` in `/metrics`, `SlidingWindowDLP` (`window >= 24`, safe `vault=None`), Redis pub/sub `CacheInvalidator`, and `deploy/docker-compose.multiworker.yml` + `deploy/nginx.conf`.
+
 ## [1.6.0] - 2026-12-26 (`update`)
 
 ### Security Hardening (Red-Team Bypass Closures)

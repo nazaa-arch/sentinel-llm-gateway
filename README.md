@@ -1,6 +1,6 @@
 # Sentinel LLM Gateway
 
-[![CI](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml) ![Update](https://img.shields.io/badge/label-update%20%7C%202026--12--24-2ea44f) [![UU PDP Catalog](https://img.shields.io/pypi/v/uupdp-mcp-skill?label=uupdp-mcp-skill)](https://pypi.org/project/uupdp-mcp-skill/) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+[![CI](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/nazaa-arch/sentinel-llm-gateway/actions/workflows/ci.yml) ![Update](https://img.shields.io/badge/label-update%20%7C%202026--12--26-2ea44f) [![UU PDP Catalog](https://img.shields.io/pypi/v/uupdp-mcp-skill?label=uupdp-mcp-skill)](https://pypi.org/project/uupdp-mcp-skill/) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 **OpenAI-compatible AI Guardrails, Indonesian & Global PII Redaction Vault, UU PDP Compliance Catalog Integration, Semantic Cache, and Observability Proxy built with FastAPI.**
 
@@ -67,6 +67,14 @@ flowchart LR
    - **Recommended Companion Package**: Integrates natively with **[`nazaa-arch/uupdp-mcp-skill`](https://github.com/nazaa-arch/uupdp-mcp-skill)** on [PyPI (`uupdp-mcp-skill`)](https://pypi.org/project/uupdp-mcp-skill/).
    - **Pasal 4 Specific vs. General PII Tagging**: Automatically classifies detected PII into **Data Pribadi Spesifik** (`Pasal 4 ayat (2)` — `NPWP`, `CARD`, `BANK_ACCOUNT`, triggering `uupdp-034-dpia`) and **Data Pribadi Umum** (`Pasal 4 ayat (3)` — `NIK`, `PHONE`, `EMAIL`, `MENTION`).
    - **Pasal 56 Cross-Border LLM Transfer Detection**: Detects when prompts route to cross-border cloud LLM APIs (`gemini`, `openai`) vs. local/LAN `ollama` and maps applicable article-cited controls (`GET /v1/compliance/uupdp`, `POST /v1/compliance/uupdp/assess`).
+
+7. **Enterprise v2.0 Capabilities (`l2_classifier.py`, `ner.py`, `storage.py`, `tenants.py`, `tools.py`, `observability.py`, `stream_dlp.py`, `deploy/`)**
+   - **L2 Gray-Zone Classifier (`SENTINEL_L2_BACKEND=heuristic|ollama`)**: Escalates only gray-zone prompts (`warn <= risk < block`) with hashed LRU caching and a 3-failure / 30s circuit breaker.
+   - **Unstructured PII NER (`SENTINEL_ENABLE_NER_PII=true`)**: Detects Indonesian/English spelled-out digits (`min_run=8`), RT/RW addresses, DOB, postal codes, and honorific-anchored person names (`Bapak`/`Ibu`/`a.n.`).
+   - **Envelope AES-256-GCM Encryption At-Rest (`SENTINEL_MASTER_KEY`)**: Per-row random 256-bit DEK wrapped by KEK with AAD binding, cross-worker HMAC-SHA256 `blind_index`, and idempotent SQLite migration (`scripts/migrate_sqlite_to_encrypted.py --apply --verify`).
+   - **Multi-Tenant API Keys & Hard Monthly USD Budget Caps**: Admin CRUD (`/v1/admin/tenants`), salted PBKDF2-SHA256 keys (`snt_...`), key rotation, revocation, and pre-dispatch `HTTP 402` (`monthly_usd_cap_exceeded`) with automatic UTC `YYYY-MM` reset.
+   - **Tool-Calling & Indirect Injection Guardrails**: Validates OpenAI `tools` (max 64, 32 KB) and `response_format`, and sanitizes `role="tool"` outputs against indirect prompt injection & PII leaks.
+   - **Observability, Low-TTFT Sliding-Window DLP & Multi-Worker Deploy**: `X-Request-ID` propagation, native Prometheus latency histograms in `/metrics`, `SlidingWindowDLP` (`window >= 24`), Redis pub/sub `CacheInvalidator`, and `deploy/docker-compose.multiworker.yml` + `deploy/nginx.conf`.
 
 ---
 
@@ -138,10 +146,17 @@ cp .env.example .env
 # SENTINEL_API_KEY=replace-with-strong-random-key
 ```
 
-### 3. Run with Docker Compose
+### 3. Run with Docker Compose (Single-Node or Multi-Worker)
 
 ```bash
+# Single-node quickstart:
 docker compose up --build
+
+# Multi-worker enterprise stack (Postgres pgvector + Redis + Nginx + 4 Sentinel replicas):
+docker compose -f deploy/docker-compose.multiworker.yml up -d --build --scale sentinel=4
+
+# Migrate an existing SQLite DB to AES-256-GCM envelope encryption:
+python scripts/migrate_sqlite_to_encrypted.py --db data/sentinel_gateway.db --apply --verify
 ```
 
 ---

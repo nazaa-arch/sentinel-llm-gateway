@@ -31,6 +31,12 @@ from sentinel_gateway.compliance import (
 )
 from sentinel_gateway.config import PolicyMode, Settings, get_settings
 from sentinel_gateway.guardrails import GuardrailsEngine
+from sentinel_gateway.l2_classifier import (
+    HeuristicL2Backend,
+    L2ClassifierGate,
+    OllamaJudgeBackend,
+)
+from sentinel_gateway.observability import LatencyHistogram, new_request_id
 from sentinel_gateway.pii import PIIRedactor, PIIVault, StreamingPIIRestorer
 from sentinel_gateway.providers import (
     ProviderRouter,
@@ -56,11 +62,20 @@ from sentinel_gateway.schemas import (
     PIIEntityOut,
     ReadinessResponse,
     SentinelMetadata,
+    TenantCreateRequest,
+    TenantCreateResponse,
+    TenantOut,
     UsageStats,
     UUPDPAssessRequest,
     UUPDPComplianceResponse,
 )
 from sentinel_gateway.telemetry import SlidingWindowRateLimiter, TelemetryStore
+from sentinel_gateway.tenants import TenantRecord, TenantStore
+from sentinel_gateway.tools import (
+    ToolValidationError,
+    inspect_tool_result,
+    validate_tool_definitions,
+)
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _MD_IMAGE_INLINE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
@@ -240,12 +255,23 @@ def create_app(
             "Set SENTINEL_API_KEY or explicitly opt in with SENTINEL_ALLOW_INSECURE_DEV=true."
         )
 
-    redactor = PIIRedactor()
+    redactor = PIIRedactor(enable_ner=cfg.enable_ner_pii)
     guardrails = GuardrailsEngine(
         injection_block_threshold=cfg.injection_block_threshold,
         injection_warn_threshold=cfg.injection_warn_threshold,
         toxicity_block_threshold=cfg.toxicity_block_threshold,
     )
+    l2_gate: L2ClassifierGate | None = None
+    if cfg.l2_backend == "heuristic":
+        l2_gate = L2ClassifierGate(
+            HeuristicL2Backend(), fail_closed=cfg.l2_fail_closed
+        )
+    elif cfg.l2_backend == "ollama":
+        l2_gate = L2ClassifierGate(
+            OllamaJudgeBackend(base_url=cfg.ollama_base_url, model=cfg.l2_model),
+            fail_closed=cfg.l2_fail_closed,
+        )
+
     cache = SemanticCache(
         db_path=cfg.db_path,
         default_threshold=cfg.cache_similarity_threshold,
@@ -253,6 +279,8 @@ def create_app(
         max_entries=cfg.cache_max_entries,
     )
     telemetry = TelemetryStore(db_path=cfg.db_path)
+    tenant_store = TenantStore(db_path=cfg.db_path)
+    latency_hist = LatencyHistogram()
     router = ProviderRouter(cfg, simulated_demo_latency_ms=simulated_demo_latency_ms)
     rate_limiter = SlidingWindowRateLimiter(max_requests_per_minute=cfg.rate_limit_rpm)
     pii_hmac_secret = (cfg.api_key or secrets.token_hex(32)).encode("utf-8")
@@ -261,12 +289,14 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         cache.initialize()
         telemetry.initialize()
+        tenant_store.initialize()
         try:
             yield
         finally:
             await router.aclose()
             cache.close()
             telemetry.close()
+            tenant_store.close()
 
     hide_docs = cfg.environment.lower() == "production" and not cfg.expose_docs_in_production
     app = FastAPI(
@@ -292,6 +322,20 @@ def create_app(
                 allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
                 allow_headers=["Authorization", "Content-Type", "X-API-Key"],
             )
+
+    @app.middleware("http")
+    async def _request_context_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        req_id = new_request_id(request.headers.get("x-request-id"))
+        request.state.request_id = req_id
+        t0 = time.perf_counter()
+        resp = await call_next(request)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        latency_hist.observe(elapsed_ms)
+        resp.headers["X-Request-ID"] = req_id
+        return resp
 
     @app.middleware("http")
     async def _max_request_size_middleware(
@@ -357,8 +401,10 @@ def create_app(
                 return await call_next(request)
 
             token = _extract_request_api_key(request)
-            is_admin_route = path == "/v1/audit" or (
-                path == "/v1/cache" and request.method == "DELETE"
+            is_admin_route = (
+                path == "/v1/audit"
+                or path.startswith("/v1/admin/")
+                or (path == "/v1/cache" and request.method == "DELETE")
             )
 
             if is_admin_route and effective_admin_key:
@@ -376,13 +422,17 @@ def create_app(
                     )
                 if hmac.compare_digest(token, effective_admin_key):
                     return await call_next(request)
-                if expected_key and hmac.compare_digest(token, expected_key):
+                if (
+                    (expected_key and hmac.compare_digest(token, expected_key))
+                    or tenant_store.authenticate(token) is not None
+                ):
                     return JSONResponse(
                         status_code=403,
                         content={
                             "error": {
                                 "message": (
-                                    "Admin API key required for audit and cache management."
+                                    "Admin API key required for audit, tenant, and cache "
+                                    "management."
                                 ),
                                 "type": "authorization_error",
                                 "code": "admin_key_required",
@@ -406,7 +456,12 @@ def create_app(
                 valid_admin = bool(token and effective_admin_key) and hmac.compare_digest(
                     token, effective_admin_key
                 )
-                if not (valid_regular or valid_admin):
+                tenant_rec: TenantRecord | None = None
+                if not (valid_regular or valid_admin) and token:
+                    tenant_rec = tenant_store.authenticate(token)
+                if tenant_rec is not None:
+                    request.state.tenant = tenant_rec
+                elif not (valid_regular or valid_admin):
                     return JSONResponse(
                         status_code=401,
                         headers={"WWW-Authenticate": "Bearer"},
@@ -440,6 +495,9 @@ def create_app(
     app.state.guardrails = guardrails
     app.state.cache = cache
     app.state.telemetry = telemetry
+    app.state.tenant_store = tenant_store
+    app.state.l2_gate = l2_gate
+    app.state.latency_hist = latency_hist
     app.state.router = router
     app.state.rate_limiter = rate_limiter
 
@@ -511,6 +569,7 @@ def create_app(
             "# HELP sentinel_estimated_cost_saved_usd Cumulative estimated USD saved via caching.",
             "# TYPE sentinel_estimated_cost_saved_usd counter",
             f"sentinel_estimated_cost_saved_usd {m.estimated_cost_saved_usd}",
+            *latency_hist.render_prometheus(),
             "",
         ]
         return PlainTextResponse(
@@ -743,6 +802,50 @@ def create_app(
         resolved_provider, resolved_model = router.resolve_provider_and_model(
             req_provider, payload.model
         )
+
+        # 1b. Validate optional OpenAI tools / response_format schemas
+        if payload.tools is not None or payload.response_format is not None:
+            try:
+                validate_tool_definitions(payload.tools, payload.response_format)
+            except ToolValidationError as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "message": exc.message,
+                            "type": "invalid_request_error",
+                            "code": "invalid_tool_definition",
+                        }
+                    },
+                )
+
+        # 1c. Multi-tenant monthly USD budget cap enforcement (HTTP 402 before upstream call)
+        active_tenant: TenantRecord | None = getattr(request.state, "tenant", None)
+        if active_tenant is None:
+            req_token = _extract_request_api_key(request)
+            if req_token:
+                active_tenant = tenant_store.authenticate(req_token)
+        if active_tenant is not None:
+            est_req_tokens = estimate_messages_tokens(payload.messages)
+            est_req_cost = estimate_cost_usd(
+                resolved_model, est_req_tokens, payload.max_tokens or 256
+            )
+            budget = tenant_store.check_budget(active_tenant, est_req_cost)
+            if not budget.allowed:
+                return JSONResponse(
+                    status_code=402,
+                    content={
+                        "error": {
+                            "message": (
+                                f"Tenant '{active_tenant.tenant_id}' exceeded monthly USD "
+                                f"budget cap ({budget.spent_usd:.4f}/{budget.cap_usd:.4f} USD "
+                                f"for {budget.period})."
+                            ),
+                            "type": "budget_exceeded_error",
+                            "code": budget.reason,
+                        }
+                    },
+                )
         effective_max_tokens = payload.max_tokens
         if (
             not is_admin
@@ -764,6 +867,25 @@ def create_app(
 
         guard_eval = guardrails.evaluate(combined_user_text, policy_mode=policy_mode)
 
+        # 2b. Optional Gray-Zone L2 ML/LLM Classifier Escalation
+        if l2_gate is not None and guard_eval.allowed:
+            l2_verdict = await l2_gate.inspect_gray_zone(
+                combined_user_text,
+                l1_risk=guard_eval.risk_score,
+                warn_threshold=cfg.injection_warn_threshold,
+                block_threshold=cfg.injection_block_threshold,
+            )
+            if l2_verdict is not None and l2_verdict.is_adversarial:
+                guard_eval.injection_score = max(guard_eval.injection_score, l2_verdict.score)
+                guard_eval.risk_score = max(guard_eval.risk_score, l2_verdict.score)
+                guard_eval.warnings.append(
+                    f"L2 classifier ({l2_verdict.backend}) flagged gray-zone prompt "
+                    f"(score={l2_verdict.score:.2f}, reason={l2_verdict.reason})."
+                )
+                if policy_mode == "block":
+                    guard_eval.action = "block"
+                    guard_eval.allowed = False
+
         # 3. Scan & redact PII across ALL message roles (system, user, assistant, tool)
         vault = PIIVault()
         all_pii_entities = []
@@ -772,7 +894,23 @@ def create_app(
         redacted_system_parts: list[str] = []
 
         for msg in payload.messages:
-            if msg.role in ("user", "tool") and guard_eval.action == "redact":
+            if msg.role == "tool":
+                tool_check = inspect_tool_result(
+                    msg.content,
+                    guardrails=guardrails,
+                    redactor=redactor,
+                    vault=vault,
+                    redact_pii=redact_pii,
+                )
+                policy_warnings.extend(tool_check.warnings)
+                all_pii_entities.extend(tool_check.pii_entities)
+                redacted_user_parts.append(tool_check.sanitized_content)
+                redacted_messages.append(
+                    ChatMessage(role="tool", content=tool_check.sanitized_content)
+                )
+                continue
+
+            if msg.role == "user" and guard_eval.action == "redact":
                 if len(inspected_msgs) == 1:
                     candidate_text = guard_eval.sanitized_text
                 else:
@@ -1108,6 +1246,8 @@ def create_app(
                     )
 
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                if active_tenant is not None and est_cost > 0:
+                    tenant_store.record_spend(active_tenant.tenant_id, est_cost)
                 telemetry.record(
                     provider=stream_prov,
                     model=stream_model,
@@ -1259,6 +1399,12 @@ def create_app(
             else estimate_cost_usd(actual_model, prompt_tokens, completion_tokens)
         )
 
+        if active_tenant is not None and est_cost > 0:
+            tenant_store.record_spend(active_tenant.tenant_id, est_cost)
+
+        if active_tenant is not None and not cache_hit and not coalesced and est_cost > 0:
+            tenant_store.record_spend(active_tenant.tenant_id, est_cost)
+
         telemetry.record(
             provider=actual_provider,
             model=actual_model,
@@ -1331,6 +1477,50 @@ def create_app(
     async def clear_cache() -> CacheClearResponse:
         cleared = cache.clear()
         return CacheClearResponse(cleared_entries=cleared)
+
+    @app.post(
+        "/v1/admin/tenants",
+        response_model=TenantCreateResponse,
+        tags=["Multi-Tenant Admin"],
+    )
+    async def create_tenant(payload: TenantCreateRequest) -> TenantCreateResponse:
+        rec, raw_key = tenant_store.create_tenant(
+            payload.tenant_id,
+            payload.name,
+            rate_limit_rpm=payload.rate_limit_rpm,
+            monthly_usd_cap=payload.monthly_usd_cap,
+        )
+        return TenantCreateResponse(
+            tenant=TenantOut(**rec.__dict__),
+            api_key=raw_key,
+        )
+
+    @app.get(
+        "/v1/admin/tenants",
+        response_model=list[TenantOut],
+        tags=["Multi-Tenant Admin"],
+    )
+    async def list_tenants() -> list[TenantOut]:
+        return [TenantOut(**t.__dict__) for t in tenant_store.list_tenants()]
+
+    @app.post(
+        "/v1/admin/tenants/{tenant_id}/rotate",
+        tags=["Multi-Tenant Admin"],
+    )
+    async def rotate_tenant_key(tenant_id: str) -> Response:
+        new_key = tenant_store.rotate_key(tenant_id)
+        if new_key is None:
+            return JSONResponse(status_code=404, content={"error": "Tenant not found."})
+        return JSONResponse(status_code=200, content={"tenant_id": tenant_id, "api_key": new_key})
+
+    @app.delete(
+        "/v1/admin/tenants/{tenant_id}",
+        tags=["Multi-Tenant Admin"],
+    )
+    async def revoke_tenant(tenant_id: str) -> Response:
+        if not tenant_store.revoke_tenant(tenant_id):
+            return JSONResponse(status_code=404, content={"error": "Tenant not found."})
+        return JSONResponse(status_code=200, content={"tenant_id": tenant_id, "status": "revoked"})
 
     return app
 

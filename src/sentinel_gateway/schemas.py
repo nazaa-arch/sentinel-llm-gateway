@@ -37,6 +37,9 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int | None = Field(default=512, ge=1, le=16384)
     stream: bool = False
     user: str | None = Field(default=None, max_length=128)
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
     sentinel_options: SentinelOptions | None = None
 
 
@@ -240,6 +243,34 @@ class ReadinessResponse(BaseModel):
     telemetry_db_ok: bool
     provider: str
     model: str
+
+
+class TenantCreateRequest(BaseModel):
+    """Admin payload to register a new isolated tenant with monthly USD budget cap."""
+
+    tenant_id: str = Field(..., min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9\-_]+$")
+    name: str = Field(..., min_length=1, max_length=128)
+    rate_limit_rpm: int = Field(default=120, ge=1, le=100_000)
+    monthly_usd_cap: float = Field(default=50.0, ge=0.0)
+
+
+class TenantOut(BaseModel):
+    """Public tenant descriptor (never exposes key hash)."""
+
+    tenant_id: str
+    name: str
+    key_prefix: str
+    rate_limit_rpm: int
+    monthly_usd_cap: float
+    active: bool
+    created_at: str
+
+
+class TenantCreateResponse(BaseModel):
+    """One-time response returning the newly minted plaintext tenant API key."""
+
+    tenant: TenantOut
+    api_key: str
 
 
 class CacheClearResponse(BaseModel):

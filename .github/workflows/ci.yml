@@ -34,7 +34,7 @@ jobs:
           pip install --quiet ruff==0.11.12
 
       - name: Lint with pinned Ruff
-        run: ruff check src tests eval
+        run: ruff check src tests eval scripts
 
       - name: Run unit and API integration tests
         run: pytest -v
