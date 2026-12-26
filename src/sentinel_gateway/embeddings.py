@@ -167,6 +167,8 @@ def encode_to_blob(backend: EmbeddingBackend, text: str) -> bytes:
 
 def decode_blob(blob: bytes, dim: int) -> np.ndarray | None:
     """Decode a stored embedding, returning ``None`` when it was written by another backend."""
+    if len(blob) != dim * np.dtype(np.float32).itemsize:
+        return None
     vec = np.frombuffer(blob, dtype=np.float32)
     if vec.shape != (dim,):
         return None
