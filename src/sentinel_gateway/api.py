@@ -13,6 +13,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 import httpx
@@ -31,6 +32,7 @@ from sentinel_gateway.compliance import (
     is_cross_border_provider,
 )
 from sentinel_gateway.config import PolicyMode, Settings, get_settings
+from sentinel_gateway.embeddings import build_embedding_backend
 from sentinel_gateway.guardrails import GuardrailsEngine
 from sentinel_gateway.l2_classifier import (
     HeuristicL2Backend,
@@ -84,6 +86,13 @@ from sentinel_gateway.tools import (
     inspect_tool_result,
     validate_tool_definitions,
 )
+
+if TYPE_CHECKING:
+    from sentinel_gateway.distributed import (
+        PostgresSemanticCache,
+        PostgresTelemetryStore,
+        PostgresTenantStore,
+    )
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _MD_IMAGE_INLINE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
@@ -220,6 +229,7 @@ def _format_sse_chunk(
     *,
     role: str | None = None,
     content: str | None = None,
+    tool_calls: list[dict] | None = None,
     finish_reason: str | None = None,
     sentinel: dict | None = None,
 ) -> str:
@@ -228,6 +238,8 @@ def _format_sse_chunk(
         delta["role"] = role
     if content is not None:
         delta["content"] = content
+    if tool_calls is not None:
+        delta["tool_calls"] = tool_calls
     payload: dict[str, object] = {
         "id": completion_id,
         "object": "chat.completion.chunk",
@@ -263,7 +275,11 @@ def create_app(
             "Set SENTINEL_API_KEY or explicitly opt in with SENTINEL_ALLOW_INSECURE_DEV=true."
         )
 
-    redactor = PIIRedactor(enable_ner=cfg.enable_ner_pii)
+    redactor = PIIRedactor(
+        enable_ner=cfg.enable_ner_pii,
+        ner_backend=cfg.ner_backend,
+        ner_model=cfg.ner_model,
+    )
     guardrails = GuardrailsEngine(
         injection_block_threshold=cfg.injection_block_threshold,
         injection_warn_threshold=cfg.injection_warn_threshold,
@@ -286,15 +302,43 @@ def create_app(
         )
 
     envelope_cipher = EnvelopeCipher.from_base64(cfg.master_key) if cfg.master_key else None
-    cache = SemanticCache(
-        db_path=cfg.db_path,
-        default_threshold=cfg.cache_similarity_threshold,
-        ttl_seconds=cfg.cache_ttl_seconds,
-        max_entries=cfg.cache_max_entries,
-        cipher=envelope_cipher,
-    )
-    telemetry = TelemetryStore(db_path=cfg.db_path, cipher=envelope_cipher)
-    tenant_store = TenantStore(db_path=cfg.db_path)
+    embedding_backend = build_embedding_backend(cfg)
+
+    # Shared-state backends: Postgres when SENTINEL_DATABASE_URL is set (multi-replica),
+    # otherwise the single-node SQLite stores.
+    cache: SemanticCache | PostgresSemanticCache
+    telemetry: TelemetryStore | PostgresTelemetryStore
+    tenant_store: TenantStore | PostgresTenantStore
+    if cfg.database_url:
+        from sentinel_gateway.distributed import (
+            PostgresSemanticCache,
+            PostgresTelemetryStore,
+            PostgresTenantStore,
+        )
+
+        cache = PostgresSemanticCache(
+            dsn=cfg.database_url,
+            default_threshold=cfg.cache_similarity_threshold,
+            ttl_seconds=cfg.cache_ttl_seconds,
+            max_entries=cfg.cache_max_entries,
+            cipher=envelope_cipher,
+            embedding_backend=embedding_backend,
+        )
+        telemetry = PostgresTelemetryStore(dsn=cfg.database_url, cipher=envelope_cipher)
+        tenant_store = PostgresTenantStore(dsn=cfg.database_url)
+        logger.info("Shared state backend: postgresql")
+    else:
+        cache = SemanticCache(
+            db_path=cfg.db_path,
+            default_threshold=cfg.cache_similarity_threshold,
+            ttl_seconds=cfg.cache_ttl_seconds,
+            max_entries=cfg.cache_max_entries,
+            cipher=envelope_cipher,
+            embedding_backend=embedding_backend,
+        )
+        telemetry = TelemetryStore(db_path=cfg.db_path, cipher=envelope_cipher)
+        tenant_store = TenantStore(db_path=cfg.db_path)
+        logger.info("Shared state backend: sqlite")
     latency_hist = LatencyHistogram()
     router = ProviderRouter(cfg, simulated_demo_latency_ms=simulated_demo_latency_ms)
     rate_limiter: SlidingWindowRateLimiter | RedisSlidingWindowRateLimiter = (
@@ -1075,7 +1119,7 @@ def create_app(
                 max_tokens=effective_max_tokens,
                 pii_signature=pii_signature,
             )
-            if can_use_cache
+            if can_use_cache and not payload.tools and payload.response_format is None
             else None
         )
 
@@ -1497,9 +1541,6 @@ def create_app(
             else estimate_cost_usd(actual_model, prompt_tokens, completion_tokens)
         )
 
-        if active_tenant is not None and est_cost > 0:
-            tenant_store.record_spend(active_tenant.tenant_id, est_cost)
-
         if active_tenant is not None and not cache_hit and not coalesced and est_cost > 0:
             tenant_store.record_spend(active_tenant.tenant_id, est_cost)
 
@@ -1526,6 +1567,14 @@ def create_app(
         response.headers["X-Sentinel-PII-Count"] = str(len(all_pii_entities))
         response.headers["X-Sentinel-Latency-Ms"] = str(elapsed_ms)
 
+        out_tool_calls = (
+            provider_result.tool_calls
+            if not cache_hit and "provider_result" in locals()
+            else None
+        )
+        out_finish_reason = (
+            provider_result.finish_reason if "provider_result" in locals() else "stop"
+        )
         return ChatCompletionResponse(
             id=f"chatcmpl-sentinel-{uuid.uuid4().hex[:12]}",
             created=int(time.time()),
@@ -1533,8 +1582,12 @@ def create_app(
             choices=[
                 ChatCompletionChoice(
                     index=0,
-                    message=ChatMessage(role="assistant", content=assistant_text),
-                    finish_reason="stop",
+                    message=ChatMessage(
+                        role="assistant",
+                        content=assistant_text,
+                        tool_calls=out_tool_calls,
+                    ),
+                    finish_reason=out_finish_reason,
                 )
             ],
             usage=UsageStats(

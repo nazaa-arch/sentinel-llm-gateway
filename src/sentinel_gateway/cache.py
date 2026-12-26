@@ -16,6 +16,13 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from sentinel_gateway.embeddings import (
+    EmbeddingBackend,
+    HashEmbeddingBackend,
+    decode_blob,
+    encode_to_blob,
+)
+
 if TYPE_CHECKING:
     from sentinel_gateway.storage import EnvelopeCipher
 
@@ -592,6 +599,7 @@ class SemanticCache:
         max_entries: int = 2000,
         max_scopes: int = 256,
         cipher: EnvelopeCipher | None = None,
+        embedding_backend: EmbeddingBackend | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.default_threshold = default_threshold
@@ -599,11 +607,16 @@ class SemanticCache:
         self.max_entries = max_entries
         self.max_scopes = max_scopes
         self.cipher = cipher
-        self.vectorizer = PromptVectorizer()
+        self.embedder: EmbeddingBackend = embedding_backend or HashEmbeddingBackend()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._scopes: OrderedDict[str, _ScopeVectorIndex] = OrderedDict()
         self._pending_hits: dict[int, int] = {}
+
+    @property
+    def vectorizer(self) -> EmbeddingBackend:
+        """Backwards-compatible alias for the configured embedding backend."""
+        return self.embedder
 
     def _ensure_connected(self) -> sqlite3.Connection:
         """Lazily open the SQLite connection with high-throughput WAL/mmap pragmas."""
@@ -645,7 +658,8 @@ class SemanticCache:
                     expires_at REAL NOT NULL,
                     hit_count INTEGER NOT NULL DEFAULT 0,
                     blind_index TEXT,
-                    enc_version INTEGER NOT NULL DEFAULT 0
+                    enc_version INTEGER NOT NULL DEFAULT 0,
+                    embedding_model TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -655,6 +669,11 @@ class SemanticCache:
             if "enc_version" not in cols:
                 conn.execute(
                     "ALTER TABLE semantic_cache ADD COLUMN enc_version INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "embedding_model" not in cols:
+                conn.execute(
+                    "ALTER TABLE semantic_cache "
+                    "ADD COLUMN embedding_model TEXT NOT NULL DEFAULT '';"
                 )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_cache_exact "
@@ -679,12 +698,13 @@ class SemanticCache:
         temperature: float | None = None,
         max_tokens: int | None = None,
         pii_signature: str = "",
+        embedding_signature: str = "",
     ) -> str:
         temp_part = "" if temperature is None else f"{temperature:.3f}"
         max_tok_part = "" if max_tokens is None else str(max_tokens)
         raw = (
             f"{provider}::{model}::{tenant_scope}::{history_hash}::"
-            f"{temp_part}::{max_tok_part}::{pii_signature}::"
+            f"{temp_part}::{max_tok_part}::{pii_signature}::{embedding_signature}::"
             f"{normalize_for_exact_hash(system_prompt)}"
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -693,6 +713,10 @@ class SemanticCache:
     def _make_exact_hash(scope_key: str, prompt: str) -> str:
         raw = f"{scope_key}::{normalize_for_exact_hash(prompt)}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _embedding_signature(self) -> str:
+        """Namespace cache scopes by embedding backend identity and dimension."""
+        return f"{self.embedder.name}:{self.embedder.version}:{self.embedder.dim}"
 
     def _get_or_load_scope_locked(
         self, conn: sqlite3.Connection, scope_key: str, now: float
@@ -714,11 +738,11 @@ class SemanticCache:
             (scope_key, now),
         ).fetchall()
 
-        idx = _ScopeVectorIndex(self.vectorizer.dim)
+        idx = _ScopeVectorIndex(self.embedder.dim)
         aad = scope_key.encode("utf-8")
         for r in rows:
-            vec = np.frombuffer(r[5], dtype=np.float32)
-            if vec.shape == (self.vectorizer.dim,):
+            vec = decode_blob(bytes(r[5]), self.embedder.dim)
+            if vec is not None:
                 raw_resp = r[2]
                 raw_prompt = r[9]
                 if self.cipher is not None:
@@ -758,7 +782,7 @@ class SemanticCache:
                         prompt_tokens_est=int(r[6]),
                         completion_tokens_est=int(r[7]),
                         expires_at=float(r[8]),
-                        vector=vec.copy(),
+                        vector=vec,
                         polarity_fp=polarity_fp,
                         numeric_fp=numeric_fp,
                         placeholder_fp=placeholder_fp,
@@ -811,6 +835,7 @@ class SemanticCache:
             temperature=temperature,
             max_tokens=max_tokens,
             pii_signature=pii_signature,
+            embedding_signature=self._embedding_signature(),
         )
         exact_hash = self._make_exact_hash(scope_key, prompt)
         now = time.time()
@@ -836,7 +861,7 @@ class SemanticCache:
                 )
 
             # 2. Contiguous float32 BLAS SGEMV cosine similarity with polarity/numeric/PII guard
-            query_vec = self.vectorizer.encode(prompt)
+            query_vec = self.embedder.encode(prompt)
             similarities = scope_idx.matrix @ query_vec
             candidate_indices = np.flatnonzero(similarities >= active_threshold)
             if candidate_indices.size == 0:
@@ -900,10 +925,11 @@ class SemanticCache:
             temperature=temperature,
             max_tokens=max_tokens,
             pii_signature=pii_signature,
+            embedding_signature=self._embedding_signature(),
         )
         exact_hash = self._make_exact_hash(scope_key, prompt)
-        vec = self.vectorizer.encode(prompt)
-        embedding = vec.tobytes()
+        vec = self.embedder.encode(prompt)
+        embedding = encode_to_blob(self.embedder, prompt)
         polarity_fp, numeric_fp, placeholder_fp = extract_semantic_guard_fingerprint(prompt)
 
         with self._lock:
@@ -938,9 +964,9 @@ class SemanticCache:
                     INSERT INTO semantic_cache (
                         exact_hash, scope_key, model, provider, prompt_text, response_text,
                         embedding, prompt_tokens_est, completion_tokens_est, created_at,
-                        expires_at, blind_index, enc_version
+                        expires_at, blind_index, enc_version, embedding_model
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         exact_hash,
@@ -956,6 +982,7 @@ class SemanticCache:
                         expires_at,
                         blind_idx,
                         enc_ver,
+                        self._embedding_signature(),
                     ),
                 )
                 new_id = int(cur.lastrowid or 0)

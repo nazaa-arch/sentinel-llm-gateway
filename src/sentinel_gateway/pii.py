@@ -406,13 +406,23 @@ class _CandidateSpan:
 class PIIRedactor:
     """Indonesian and global PII detector and reversible redactor."""
 
-    def __init__(self, *, enable_ner: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        enable_ner: bool = False,
+        ner_backend: str = "rule",
+        ner_model: str = "",
+    ) -> None:
         self.enable_ner = enable_ner
         self._ner = None
         if enable_ner:
-            from sentinel_gateway.ner import RuleNERBackend
+            from sentinel_gateway.ner import RuleNERBackend, StatisticalNERBackend
 
-            self._ner = RuleNERBackend()
+            self._ner = (
+                StatisticalNERBackend(ner_model)
+                if ner_backend == "statistical" and ner_model
+                else RuleNERBackend()
+            )
 
     def detect_candidates(self, text: str) -> list[_CandidateSpan]:
         """Collect validated PII candidate spans using length-preserving normalization."""

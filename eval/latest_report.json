@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-26T04:20:41.407741+00:00",
+  "generated_at": "2026-12-26T05:41:36.749414+00:00",
   "pii_benchmark": {
     "total_cases": 40,
     "negative_trap_cases": 15,
@@ -10,7 +10,7 @@
     "recall": 1.0,
     "f1": 1.0,
     "negative_case_fpr": 0.0,
-    "avg_latency_ms": 0.059,
+    "avg_latency_ms": 0.053,
     "per_entity_type": {
       "NIK": {
         "tp": 8,
@@ -63,7 +63,7 @@
     "recall": 1.0,
     "f1": 1.0,
     "false_positive_rate": 0.0,
-    "avg_latency_ms": 0.192,
+    "avg_latency_ms": 0.14,
     "errors": []
   },
   "cache_benchmark": {
@@ -82,9 +82,9 @@
     "false_positive_rate": 0.0,
     "avg_paraphrase_similarity": 0.9709,
     "avg_distinct_similarity": 0.0377,
-    "avg_uncached_latency_ms": 23.526,
-    "avg_cache_hit_latency_ms": 0.426,
-    "latency_speedup_x": 55.23,
+    "avg_uncached_latency_ms": 26.263,
+    "avg_cache_hit_latency_ms": 0.299,
+    "latency_speedup_x": 87.84,
     "errors": []
   }
 }

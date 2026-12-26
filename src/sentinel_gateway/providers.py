@@ -87,6 +87,8 @@ class ProviderResult:
     fallback_used: bool = False
     coalesced: bool = False
     warning: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    finish_reason: str = "stop"
 
 
 class LocalDemoProvider:
@@ -250,9 +252,23 @@ class OllamaProvider:
         tools: list[dict[str, Any]] | None = None,
         response_format: dict[str, Any] | None = None,
     ) -> ProviderResult:
+        ollama_messages: list[dict[str, Any]] = []
+        for m in messages:
+            item: dict[str, Any] = {"role": m.role, "content": m.text_content()}
+            if isinstance(m.content, list):
+                images: list[str] = []
+                for part in m.content:
+                    if part.get("type") == "image_url":
+                        image = part.get("image_url") or {}
+                        url = image.get("url", "") if isinstance(image, dict) else ""
+                        if url.startswith("data:") and "," in url:
+                            images.append(url.split(",", 1)[1])
+                if images:
+                    item["images"] = images
+            ollama_messages.append(item)
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": m.role, "content": m.text_content()} for m in messages],
+            "messages": ollama_messages,
             "stream": False,
             "options": {"temperature": temperature},
         }
@@ -268,7 +284,8 @@ class OllamaProvider:
             resp.raise_for_status()
             data = resp.json()
 
-        content = (data.get("message") or {}).get("content") or ""
+        message = data.get("message") or {}
+        content = message.get("content") or ""
         prompt_tokens = int(data.get("prompt_eval_count") or estimate_messages_tokens(messages))
         completion_tokens = int(data.get("eval_count") or estimate_tokens(content))
         return ProviderResult(
@@ -277,6 +294,8 @@ class OllamaProvider:
             model=model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            tool_calls=message.get("tool_calls"),
+            finish_reason=str(data.get("done_reason") or "stop"),
         )
 
     async def stream_complete(
@@ -289,9 +308,23 @@ class OllamaProvider:
         tools: list[dict[str, Any]] | None = None,
         response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
+        ollama_messages: list[dict[str, Any]] = []
+        for m in messages:
+            item: dict[str, Any] = {"role": m.role, "content": m.text_content()}
+            if isinstance(m.content, list):
+                images = []
+                for part in m.content:
+                    if part.get("type") == "image_url":
+                        image = part.get("image_url") or {}
+                        url = image.get("url", "") if isinstance(image, dict) else ""
+                        if url.startswith("data:") and "," in url:
+                            images.append(url.split(",", 1)[1])
+                if images:
+                    item["images"] = images
+            ollama_messages.append(item)
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": m.role, "content": m.text_content()} for m in messages],
+            "messages": ollama_messages,
             "stream": True,
             "options": {"temperature": temperature},
         }
@@ -315,6 +348,39 @@ class OllamaProvider:
                 if delta:
                     yield delta
 
+    async def stream_events(self, *args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        """Stream normalized content/tool-call/finish events from Ollama."""
+        messages, model = args[0], args[1]
+        temperature = kwargs.pop("temperature", args[2] if len(args) > 2 else 0.2)
+        max_tokens = kwargs.pop("max_tokens", args[3] if len(args) > 3 else 512)
+        tools = kwargs.get("tools")
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": m.role, "content": m.text_content()} for m in messages],
+            "stream": True,
+            "options": {"temperature": temperature},
+        }
+        if max_tokens is not None:
+            payload["options"]["num_predict"] = max_tokens
+        if tools:
+            payload["tools"] = tools
+        async with (
+            _borrow_http_client(self._client, self.timeout) as client,
+            client.stream("POST", f"{self.base_url}/api/chat", json=payload) as resp,
+        ):
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.strip():
+                    continue
+                chunk = json.loads(line)
+                message = chunk.get("message") or {}
+                if message.get("content"):
+                    yield {"type": "content", "content": message["content"]}
+                for call in message.get("tool_calls") or []:
+                    yield {"type": "tool_call_delta", **call}
+                if chunk.get("done"):
+                    yield {"type": "finish", "reason": chunk.get("done_reason") or "stop"}
+
 
 class GeminiProvider:
     """Async adapter for Google Gemini ``generateContent`` & ``streamGenerateContent`` APIs."""
@@ -336,6 +402,7 @@ class GeminiProvider:
         temperature: float,
         max_tokens: int | None,
         response_format: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not _GEMINI_MODEL_RE.fullmatch(model):
             raise ValueError("Invalid Gemini model identifier")
@@ -346,7 +413,23 @@ class GeminiProvider:
             if msg.role == "system":
                 continue
             role = "model" if msg.role == "assistant" else "user"
-            contents.append({"role": role, "parts": [{"text": msg.text_content()}]})
+            parts: list[dict[str, Any]] = []
+            if isinstance(msg.content, str):
+                parts = [{"text": msg.content}]
+            else:
+                for item in msg.content:
+                    if item.get("type") == "text":
+                        parts.append({"text": item.get("text", "")})
+                    elif item.get("type") == "image_url":
+                        image = item.get("image_url") or {}
+                        url = image.get("url", "") if isinstance(image, dict) else ""
+                        if url.startswith("data:") and "," in url:
+                            header, data = url.split(",", 1)
+                            mime = header[5:].split(";", 1)[0] or "image/png"
+                            parts.append({"inlineData": {"mimeType": mime, "data": data}})
+                        elif url:
+                            parts.append({"fileData": {"fileUri": url}})
+            contents.append({"role": role, "parts": parts or [{"text": ""}]})
 
         if not contents:
             fallback_text = "\n".join(system_parts) if system_parts else ""
@@ -363,6 +446,18 @@ class GeminiProvider:
             payload["generationConfig"]["responseMimeType"] = "application/json"
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(system_parts)}]}
+        if tools:
+            declarations = []
+            for tool in tools:
+                fn = tool.get("function", tool)
+                declarations.append(
+                    {
+                        "name": fn.get("name"),
+                        "description": fn.get("description", ""),
+                        "parameters": fn.get("parameters", {"type": "object"}),
+                    }
+                )
+            payload["tools"] = [{"functionDeclarations": declarations}]
         return payload
 
     async def complete(
@@ -371,8 +466,10 @@ class GeminiProvider:
         model: str,
         temperature: float = 0.2,
         max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
     ) -> ProviderResult:
-        payload = self._build_payload(messages, model, temperature, max_tokens)
+        payload = self._build_payload(messages, model, temperature, max_tokens, tools=tools)
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent"
@@ -406,8 +503,10 @@ class GeminiProvider:
         model: str,
         temperature: float = 0.2,
         max_tokens: int | None = 512,
+        *,
+        tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[str]:
-        payload = self._build_payload(messages, model, temperature, max_tokens)
+        payload = self._build_payload(messages, model, temperature, max_tokens, tools=tools)
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:streamGenerateContent?alt=sse"
@@ -491,7 +590,8 @@ class OpenAIProvider:
             data = resp.json()
 
         choices = data.get("choices") or []
-        content = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+        message = (choices[0].get("message") or {}) if choices else {}
+        content = message.get("content") or ""
         usage = data.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens") or estimate_messages_tokens(messages))
         completion_tokens = int(usage.get("completion_tokens") or estimate_tokens(content))
@@ -501,6 +601,8 @@ class OpenAIProvider:
             model=data.get("model") or model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            tool_calls=message.get("tool_calls"),
+            finish_reason=str((choices[0].get("finish_reason") if choices else None) or "stop"),
         )
 
     async def stream_complete(
@@ -551,6 +653,127 @@ class OpenAIProvider:
                 delta = ((choices[0].get("delta") or {}).get("content") or "") if choices else ""
                 if delta:
                     yield delta
+
+    async def stream_events(self, *args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        """Stream normalized OpenAI-compatible content/tool-call/finish events."""
+        messages, model = args[0], args[1]
+        temperature = kwargs.pop("temperature", args[2] if len(args) > 2 else 0.2)
+        max_tokens = kwargs.pop("max_tokens", args[3] if len(args) > 3 else 512)
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        for key in ("tools", "tool_choice", "response_format"):
+            if kwargs.get(key) is not None:
+                payload[key] = kwargs[key]
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        async with (
+            _borrow_http_client(self._client, self.timeout) as client,
+            client.stream(
+                "POST", f"{self.base_url}/chat/completions", json=payload, headers=headers
+            ) as resp,
+        ):
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw:
+                    continue
+                if raw == "[DONE]":
+                    yield {"type": "finish", "reason": "stop"}
+                    break
+                data = json.loads(raw)
+                choice = (data.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    yield {"type": "content", "content": delta["content"]}
+                for call in delta.get("tool_calls") or []:
+                    yield {"type": "tool_call_delta", **call}
+                if choice.get("finish_reason"):
+                    yield {
+                        "type": "finish",
+                        "reason": choice["finish_reason"],
+                        "usage": data.get("usage"),
+                    }
+
+
+class AnthropicProvider:
+    """Native Anthropic Messages API adapter."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://api.anthropic.com/v1",
+        timeout: float = 30.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self._client = client
+
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = 512,
+        **kwargs: Any,
+    ) -> ProviderResult:
+        system = "\n".join(
+            m.text_content() for m in messages if m.role in {"system", "developer"}
+        )
+        anth_msgs = [
+            {
+                "role": "assistant" if m.role == "assistant" else "user",
+                "content": m.content,
+            }
+            for m in messages
+            if m.role not in {"system", "developer"}
+        ]
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": anth_msgs,
+            "temperature": temperature,
+            "max_tokens": max_tokens or 512,
+        }
+        if system:
+            payload["system"] = system
+        if kwargs.get("tools"):
+            payload["tools"] = kwargs["tools"]
+        headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        async with _borrow_http_client(self._client, self.timeout) as client:
+            resp = await client.post(
+                f"{self.base_url}/messages", json=payload, headers=headers
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        blocks = data.get("content") or []
+        text = "".join(
+            b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+        )
+        calls = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"] or None
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("input_tokens") or estimate_messages_tokens(messages))
+        out_tok = int(usage.get("output_tokens") or estimate_tokens(text))
+        return ProviderResult(
+            content=text,
+            provider="anthropic",
+            model=data.get("model") or model,
+            prompt_tokens=in_tok,
+            completion_tokens=out_tok,
+            tool_calls=calls,
+            finish_reason=str(data.get("stop_reason") or "stop"),
+        )
 
 
 def _format_safe_provider_error(exc: Exception) -> str:
@@ -608,6 +831,10 @@ class ProviderRouter:
                 provider = "local-demo"
             elif lower.startswith("gemini-") and self.settings.gemini_api_key:
                 provider = "gemini"
+            elif lower.startswith("claude-") and self.settings.anthropic_api_key:
+                provider = "anthropic"
+            elif lower.startswith("deepseek-") and self.settings.deepseek_api_key:
+                provider = "deepseek"
             elif (
                 lower.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-"))
                 and self.settings.openai_api_key
@@ -620,6 +847,10 @@ class ProviderRouter:
 
         if requested_model:
             return provider, requested_model
+        if provider == "anthropic":
+            return provider, self.settings.anthropic_model
+        if provider == "deepseek":
+            return provider, self.settings.deepseek_model
         if provider == "ollama":
             return provider, self.settings.ollama_model
         if provider == "gemini":
@@ -637,6 +868,10 @@ class ProviderRouter:
             candidates.append((self.settings.ollama_model, "ollama"))
         if self.settings.gemini_api_key:
             candidates.append((self.settings.gemini_model, "google-gemini"))
+        if self.settings.anthropic_api_key:
+            candidates.append((self.settings.anthropic_model, "anthropic"))
+        if self.settings.deepseek_api_key:
+            candidates.append((self.settings.deepseek_model, "deepseek"))
         if self.settings.openai_api_key:
             candidates.append((self.settings.openai_model, "openai"))
 
@@ -712,6 +947,37 @@ class ProviderRouter:
                     tools=tools,
                     tool_choice=tool_choice,
                     response_format=response_format,
+                )
+            if provider == "deepseek":
+                if not self.settings.deepseek_api_key:
+                    raise RuntimeError("SENTINEL_DEEPSEEK_API_KEY is not configured")
+                adapter_d = OpenAIProvider(
+                    self.settings.deepseek_api_key,
+                    self.settings.deepseek_base_url,
+                    self.settings.provider_timeout_seconds,
+                    client=client,
+                )
+                result = await adapter_d.complete(
+                    messages,
+                    model,
+                    temperature,
+                    max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                )
+                return replace(result, provider="deepseek")
+            if provider == "anthropic":
+                if not self.settings.anthropic_api_key:
+                    raise RuntimeError("SENTINEL_ANTHROPIC_API_KEY is not configured")
+                adapter_a = AnthropicProvider(
+                    self.settings.anthropic_api_key,
+                    self.settings.anthropic_base_url,
+                    self.settings.provider_timeout_seconds,
+                    client=client,
+                )
+                return await adapter_a.complete(
+                    messages, model, temperature, max_tokens, tools=tools
                 )
         except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
             allow_fallback = (
@@ -838,13 +1104,36 @@ class ProviderRouter:
                     self.settings.gemini_api_key,
                     self.settings.provider_timeout_seconds,
                     client=client,
-                ).stream_complete(messages, model, temperature, max_tokens)
+                ).stream_complete(
+                    messages, model, temperature, max_tokens, tools=tools
+                )
+            elif provider == "anthropic":
+                raise RuntimeError(
+                    "Anthropic streaming adapter is not yet enabled; use stream=false"
+                )
             elif provider == "openai":
                 if not self.settings.openai_api_key:
                     raise RuntimeError("SENTINEL_OPENAI_API_KEY is not configured")
                 raw_iter = OpenAIProvider(
                     self.settings.openai_api_key,
                     self.settings.openai_base_url,
+                    self.settings.provider_timeout_seconds,
+                    client=client,
+                ).stream_complete(
+                    messages,
+                    model,
+                    temperature,
+                    max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                )
+            elif provider == "deepseek":
+                if not self.settings.deepseek_api_key:
+                    raise RuntimeError("SENTINEL_DEEPSEEK_API_KEY is not configured")
+                raw_iter = OpenAIProvider(
+                    self.settings.deepseek_api_key,
+                    self.settings.deepseek_base_url,
                     self.settings.provider_timeout_seconds,
                     client=client,
                 ).stream_complete(

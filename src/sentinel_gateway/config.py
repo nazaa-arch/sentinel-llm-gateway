@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-ProviderName = Literal["local-demo", "ollama", "gemini", "openai"]
+ProviderName = Literal["local-demo", "ollama", "gemini", "openai", "anthropic", "deepseek", ""]
 PolicyMode = Literal["block", "redact", "warn", "allow"]
 DataResidency = Literal["auto", "domestic", "cross_border"]
 
@@ -52,6 +52,12 @@ class Settings(BaseModel):
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
+    anthropic_api_key: str | None = None
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    anthropic_model: str = "claude-3-5-sonnet-latest"
+    deepseek_api_key: str | None = None
+    deepseek_base_url: str = "https://api.deepseek.com/v1"
+    deepseek_model: str = "deepseek-chat"
     provider_timeout_seconds: float = Field(default=30.0, gt=0.1)
     fallback_to_local_demo: bool = True
     data_residency: DataResidency = "auto"
@@ -63,6 +69,8 @@ class Settings(BaseModel):
     toxicity_block_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
     enable_pii_redaction: bool = True
     enable_ner_pii: bool = False
+    ner_backend: Literal["rule", "statistical"] = "rule"
+    ner_model: str = "Davlan/bert-base-multilingual-cased-ner-hrl"
     restore_pii_by_default: bool = False
     allow_client_policy_downgrade: bool = False
     allow_client_provider_override: bool = False
@@ -79,9 +87,14 @@ class Settings(BaseModel):
     cache_max_entries: int = Field(default=2000, ge=10)
     allow_shared_cache: bool = False
     cache_pii_prompts: bool = False
+    semantic_embedding_backend: Literal["hash", "sentence-transformers", "openai"] = "hash"
+    semantic_embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    semantic_embedding_api_key: str | None = None
+    semantic_embedding_dim: int | None = Field(default=None, ge=1, le=16384)
 
     # Persistence, encryption, auth, CORS & rate limiting
     db_path: str = "data/sentinel_gateway.db"
+    database_url: str | None = None
     master_key: str | None = None
     redis_url: str | None = None
     rate_limit_rpm: int = Field(default=120, ge=1)

@@ -25,8 +25,11 @@ def extract_text_content(content: str | list[dict[str, Any]]) -> str:
 class ChatMessage(BaseModel):
     """Single OpenAI-compatible chat message (text or multimodal content array)."""
 
-    role: Literal["system", "user", "assistant", "tool"]
+    role: Literal["system", "user", "assistant", "tool", "developer", "function"]
     content: str | list[dict[str, Any]] = Field(...)
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
 
     def text_content(self) -> str:
         return extract_text_content(self.content)

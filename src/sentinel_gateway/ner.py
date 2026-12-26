@@ -177,3 +177,51 @@ class RuleNERBackend:
             )
 
         return sorted(found, key=lambda e: (e.start, -(e.end - e.start)))
+
+
+class StatisticalNERBackend:
+    """Optional HuggingFace token-classification backend with safe rule fallback.
+
+    The model is loaded lazily, so the zero-dependency gateway remains usable when
+    ``transformers`` is not installed or the model cannot be downloaded.
+    """
+
+    def __init__(self, model_name: str, *, fallback: RuleNERBackend | None = None) -> None:
+        self.model_name = model_name
+        self.fallback = fallback or RuleNERBackend()
+        self._pipeline = None
+
+    def _load(self):
+        if self._pipeline is None:
+            try:
+                from transformers import pipeline
+
+                self._pipeline = pipeline(
+                    "token-classification", model=self.model_name, aggregation_strategy="simple"
+                )
+            except Exception:  # noqa: BLE001
+                self._pipeline = False
+        return self._pipeline
+
+    def extract(self, text: str) -> list[NEREntity]:
+        pipe = self._load()
+        if not pipe:
+            return self.fallback.extract(text)
+        try:
+            entities: list[NEREntity] = []
+            for item in pipe(text):
+                label = str(item.get("entity_group") or item.get("entity") or "").upper()
+                if label in {"PER", "PERSON", "B-PER", "I-PER"}:
+                    entities.append(
+                        NEREntity(
+                            entity_type="PERSON",
+                            start=int(item["start"]),
+                            end=int(item["end"]),
+                            value=text[int(item["start"]):int(item["end"])],
+                            confidence=float(item.get("score", 0.7)),
+                            metadata={"source": "statistical_ner", "model": self.model_name},
+                        )
+                    )
+            return sorted(entities, key=lambda e: (e.start, -(e.end - e.start)))
+        except Exception:  # noqa: BLE001
+            return self.fallback.extract(text)

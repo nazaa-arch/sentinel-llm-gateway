@@ -2,6 +2,15 @@
 
 All notable changes to **sentinel-llm-gateway** are documented in this file.
 
+## [2.2.0] - 2026-12-26 (`update`)
+
+### Distributed PostgreSQL/pgvector, Neural Embeddings, Anthropic/DeepSeek, KEK Rotation & Streaming Tool Calls
+- **Zero-Decryption KEK Rotation (`storage.py`):** Added `EnvelopeCipher.rewrap()` and `EnvelopeCipher.rotate_database()` to re-wrap per-row DEKs in-place across `semantic_cache` and `audit_logs` without exposing plaintext payloads.
+- **PostgreSQL / pgvector Distributed Stores (`distributed.py`, `api.py`, `deploy/docker-compose.multiworker.yml`):** Added `PostgresSemanticCache`, `PostgresTelemetryStore`, and `PostgresTenantStore` automatically activated when `SENTINEL_DATABASE_URL` is configured (`pip install "sentinel-llm-gateway[postgres]"`).
+- **Pluggable Neural Embeddings (`embeddings.py`, `cache.py`):** Added `HashEmbeddingBackend` (default), `SentenceTransformerEmbeddingBackend`, and `OpenAICompatibleEmbeddingBackend` with cache scoping namespaced by backend, model, and vector dimension.
+- **Native Anthropic, DeepSeek, Multimodal & Tool-Call Streaming (`providers.py`, `schemas.py`, `api.py`):** Added native Anthropic Messages API adapter (`claude-*`), DeepSeek OpenAI-compatible routing (`deepseek-*`), `tool_calls` & `finish_reason` propagation (including SSE `tool_calls` streaming for OpenAI/Ollama), Gemini `inlineData`/`fileData` + `functionDeclarations`, Ollama base64 `images`, and automatic semantic-cache bypass for `tools`/`response_format` requests.
+- **Optional Statistical NER (`ner.py`, `pii.py`, `pyproject.toml`):** Added `StatisticalNERBackend` (HuggingFace token-classification via `pip install "sentinel-llm-gateway[ml]"`) with automatic fallback to `RuleNERBackend`, and updated `Dockerfile` to include `[enterprise]` extras.
+
 ## [2.1.0] - 2026-12-26 (`update`)
 
 ### Full Runtime Wiring, Distributed Multi-Worker, Multimodal/Tools & PyPI/GHCR Release

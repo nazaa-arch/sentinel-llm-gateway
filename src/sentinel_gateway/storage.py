@@ -89,6 +89,71 @@ class EnvelopeCipher:
         pt = self._aesgcm_cls(dek).decrypt(data_nonce, ct, aad)
         return pt.decode("utf-8")
 
+    def rewrap(self, payload: bytes, new_cipher: EnvelopeCipher, aad: bytes = b"") -> bytes:
+        """Re-wrap only the per-row DEK under ``new_cipher`` without decrypting payload data.
+
+        This is the primitive used by KEK rotation jobs. The ciphertext and data nonce are
+        copied byte-for-byte; only the wrapped DEK and its nonce are replaced.
+        """
+        if not isinstance(payload, bytes | bytearray | memoryview):
+            raise TypeError("rewrap expects an encrypted bytes payload")
+        blob = bytes(payload)
+        if not blob.startswith(_MAGIC) or len(blob) < _HEADER_LEN:
+            raise ValueError("payload is not an E1 envelope")
+        offset = len(_MAGIC)
+        old_nonce = blob[offset : offset + _NONCE_LEN]
+        offset += _NONCE_LEN
+        wrapped = blob[offset : offset + _WRAPPED_DEK_LEN]
+        offset += _WRAPPED_DEK_LEN
+        data_nonce = blob[offset : offset + _NONCE_LEN]
+        offset += _NONCE_LEN
+        dek = self._kek.decrypt(old_nonce, wrapped, aad)
+        new_nonce = secrets.token_bytes(_NONCE_LEN)
+        new_wrapped = new_cipher._kek.encrypt(new_nonce, dek, aad)
+        return _MAGIC + new_nonce + new_wrapped + data_nonce + blob[offset:]
+
+    @staticmethod
+    def rotate_database(db_path: str | os.PathLike[str], old_key: str, new_key: str) -> int:
+        """Re-wrap encrypted cache/audit rows in-place; plaintext payloads are never exposed."""
+        import sqlite3
+
+        old_cipher = EnvelopeCipher.from_base64(old_key)
+        new_cipher = EnvelopeCipher.from_base64(new_key)
+        conn = sqlite3.connect(str(db_path))
+        changed = 0
+        targets = (
+            ("semantic_cache", ("prompt_text", "response_text"), "scope_key"),
+            ("audit_logs", ("redacted_prompt_preview",), "'audit'"),
+        )
+        try:
+            for table, columns, aad_expr in targets:
+                try:
+                    cols_sql = ", ".join(columns)
+                    rows = conn.execute(
+                        f"SELECT id, {cols_sql}, {aad_expr} FROM {table}"
+                    ).fetchall()
+                except sqlite3.Error:
+                    continue
+                for row in rows:
+                    aad = str(row[-1]).encode()
+                    vals = []
+                    touched = False
+                    for blob in row[1:-1]:
+                        if EnvelopeCipher.is_encrypted_blob(blob):
+                            rewrapped = old_cipher.rewrap(bytes(blob), new_cipher, aad=aad)
+                            vals.append(sqlite3.Binary(rewrapped))
+                            touched = True
+                        else:
+                            vals.append(blob)
+                    if touched:
+                        sets = ", ".join(f"{c}=?" for c in columns)
+                        conn.execute(f"UPDATE {table} SET {sets} WHERE id=?", (*vals, row[0]))
+                        changed += 1
+            conn.commit()
+        finally:
+            conn.close()
+        return changed
+
     @staticmethod
     def is_encrypted_blob(value: bytes | str) -> bool:
         return isinstance(value, bytes | bytearray | memoryview) and bytes(value).startswith(
